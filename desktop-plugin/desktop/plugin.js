@@ -54,6 +54,7 @@ export {
   SessionRow,
   ProjectCard,
   NavigatorShell,
+  ProfileSelector,
   BulkBar,
   BulkTagDialog,
   SelectBox,
@@ -747,10 +748,28 @@ const chipBtn =
   'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-(--ui-stroke-secondary) ' +
   'text-(--ui-text-secondary) transition-colors hover:bg-(--chrome-action-hover) ' +
   'hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40'
-const segActive =
-  'shrink-0 rounded-md px-2.5 py-1 text-[0.75rem] font-medium bg-(--ui-accent) text-(--ui-bg-primary)'
+const segActive = 'shrink-0 rounded-md px-2.5 py-1 text-[0.75rem] font-medium'
 const segIdle =
   'shrink-0 rounded-md px-2.5 py-1 text-[0.75rem] font-medium text-(--ui-text-secondary) hover:bg-(--chrome-action-hover)'
+// The active segment wears Desktop's own active-control tint, like the sidebar's
+// active row. It is set inline: the app's stylesheet holds only the utility classes
+// its own source uses, so a class that only this plugin uses may produce no CSS.
+const segActiveStyle = {
+  backgroundColor: 'var(--ui-control-active-background, var(--chrome-action-hover))',
+  color: 'var(--ui-text-primary)'
+}
+
+const selectBoxOnStyle = {
+  backgroundColor: 'var(--ui-control-active-background, var(--chrome-action-hover))',
+  borderColor: 'var(--ui-accent)',
+  color: 'var(--ui-accent)'
+}
+
+// Props for one segment of a segmented control, so every control wears the same colours.
+function segmentProps(active) {
+  return active ? { className: segActive, style: segActiveStyle } : { className: segIdle }
+}
+
 function IconOr({ icon, glyph }) {
   const Cmp = icons?.[icon]
   return Cmp ? jsx(Cmp, { className: 'h-3.5 w-3.5 shrink-0' }) : jsx('span', { className: 'text-xs shrink-0', children: glyph })
@@ -1976,9 +1995,9 @@ function SelectBox({ checked = false, indeterminate = false, onToggle, label }) 
     tabIndex: 0,
     className:
       'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border transition-colors ' +
-      (on
-        ? 'border-(--ui-accent) bg-(--ui-accent) text-(--ui-bg-primary)'
-        : 'border-(--ui-stroke-secondary) hover:border-(--ui-accent)'),
+      (on ? '' : 'border-(--ui-stroke-secondary) hover:border-(--ui-accent)'),
+    // A ticked box wears the active-control tint with an accent tick (inline, see segActiveStyle).
+    style: on ? selectBoxOnStyle : undefined,
     onClick: (e) => {
       e.stopPropagation()
       onToggle()
@@ -3211,7 +3230,7 @@ function ProfileSelector({ catalog, activeRoute }) {
                 return jsx('button', {
                   type: 'button',
                   key,
-                  className: chosen ? segActive : segIdle,
+                  ...segmentProps(chosen),
                   'aria-pressed': Boolean(chosen),
                   'aria-label': `${label}${active ? ', active Desktop profile' : ''}`,
                   title: active ? `${label} — active Desktop profile` : `Browse ${label}`,
@@ -3306,13 +3325,13 @@ function NavigatorShell({ onClose } = {}) {
                 children: [
                   jsx('button', {
                     type: 'button',
-                    className: view === 'projects' ? segActive : segIdle,
+                    ...segmentProps(view === 'projects'),
                     onClick: () => setView('projects'),
                     children: 'Projects'
                   }),
                   jsx('button', {
                     type: 'button',
-                    className: view === 'sessions' ? segActive : segIdle,
+                    ...segmentProps(view === 'sessions'),
                     onClick: () => setView('sessions'),
                     children: 'Timeline'
                   })
