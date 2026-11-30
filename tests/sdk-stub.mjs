@@ -56,8 +56,9 @@ export const host = {
     if (activeRouteMockHandler) return activeRouteMockHandler(method, params)
     return {}
   },
-  requestProfile: async (connectionId, profile, method, params) => {
-    if (activeRouteMockHandler) return activeRouteMockHandler(method, params, { connectionId, profile })
+  // Same shape as the real SDK: requestProfile(route, method, params).
+  requestProfile: async (route, method, params) => {
+    if (activeRouteMockHandler) return activeRouteMockHandler(method, params, { route })
     return {}
   },
   profileRoutes: undefined,

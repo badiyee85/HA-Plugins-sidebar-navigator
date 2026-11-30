@@ -93,6 +93,7 @@ export {
   fetchProjectList,
   prefetchTimeline,
   sessionListQuery,
+  resetSessionListWire,
   ROUTE_CATALOG_TTL_MS,
   ROW_PAGE_SIZE,
   invalidateTagsCache,
@@ -517,12 +518,118 @@ function fetchProjectList(route) {
   return requestForRoute(route, 'projects.tree', PROJECT_LIST_PARAMS)
 }
 
+// `session.list` is answered on two wires. The standalone gateway takes {limit}
+// (up to SESSIONS_LIMIT) and returns stored sessions. The canonical gateway (hosted
+// and shared backends) lists only OPEN sessions unless `scope: 'stored'` is asked
+// for, refuses a limit above SESSION_PAGE_LIMIT and pages with `cursor`. Each rung
+// below is one way to ask. The plugin moves down a rung only on the refusal that
+// names what the next rung drops, so a real failure is shown and never retried.
+const SESSION_PAGE_LIMIT = 200
+const MAX_SESSION_PAGES = 10
+const SESSION_WIRE_MEMO_MS = 5 * 60 * 1000
+// `scope` stays first: the standalone gateway names the FIRST unknown field in its refusal.
+const SESSION_LIST_RUNGS = [{ scope: 'stored', picker: true }, { scope: 'stored' }, null]
+// The rung that last worked per route, so a standalone gateway is not asked (and
+// refused) on every 15 s refresh. It expires, so a backend upgrade is noticed.
+const sessionListRungs = new Map()
+
+function resetSessionListWire() {
+  sessionListRungs.clear()
+}
+
+// A backend from before Hermes checked request fields ignores `scope` and answers a
+// plain list without one. That answer is the standalone wire, not stored history.
+const answeredWithoutScope = new WeakSet()
+// A refusal on a later page (a cursor, say) is a real failure: only the first request
+// can show that the backend does not know a field.
+const laterPageFailures = new WeakSet()
+
+// The rung to try after `error` on `rung`, or null when the error is a real failure.
+function nextSessionListRung(rung, error) {
+  if (error && typeof error === 'object' && laterPageFailures.has(error)) return null
+  if (rung < 2 && answeredWithoutScope.has(error)) return 2
+  const message = String(error?.message ?? error ?? '')
+  if (rung < 2 && message.includes('invalid params for session.list: scope:')) return 2
+  // The canonical refusal is the bare code `invalid_params`; on the first request it can only be `picker`.
+  if (rung === 0 && message.includes('invalid_params')) return 1
+  return null
+}
+
+async function readSessionList(route, rung) {
+  const asked = SESSION_LIST_RUNGS[rung]
+  if (!asked) {
+    const plain = await requestForRoute(route, 'session.list', { limit: SESSIONS_LIMIT })
+    if (!Array.isArray(plain?.sessions)) throw new Error('Invalid session list response')
+    return plain
+  }
+  const byId = new Map()
+  let cursor
+  for (let page = 0; page < MAX_SESSION_PAGES && byId.size < SESSIONS_LIMIT; page += 1) {
+    let answer
+    try {
+      answer = await requestForRoute(route, 'session.list', {
+        ...asked,
+        limit: Math.min(SESSION_PAGE_LIMIT, SESSIONS_LIMIT - byId.size),
+        ...(cursor ? { cursor } : {})
+      })
+    } catch (error) {
+      if (page > 0 && error && typeof error === 'object') laterPageFailures.add(error)
+      throw error
+    }
+    if (!Array.isArray(answer?.sessions)) throw new Error('Invalid session list response')
+    if (answer.scope === undefined) {
+      const ignored = new Error('This backend ignores the session.list scope')
+      answeredWithoutScope.add(ignored)
+      throw ignored
+    }
+    // A list of open sessions must never pass for the history.
+    if (answer.scope !== 'stored') throw new Error('Session list did not return stored sessions')
+    // Pages are built one by one, so a conversation can come back on a later page.
+    for (const row of answer.sessions) if (row?.id != null && !byId.has(row.id)) byId.set(row.id, row)
+    cursor = answer.next_cursor
+    if (!cursor) break
+  }
+  return { sessions: [...byId.values()], scope: 'stored' }
+}
+
+async function fetchSessionList(route) {
+  const key = routeKey(route)
+  const memo = sessionListRungs.get(key)
+  const fresh = Boolean(memo) && Date.now() - memo.at < SESSION_WIRE_MEMO_MS
+  let rung = fresh ? memo.rung : 0
+  let remembered = fresh
+  for (;;) {
+    try {
+      const result = await readSessionList(route, rung)
+      if (rung === 0) sessionListRungs.delete(key)
+      else sessionListRungs.set(key, { rung, at: fresh && memo.rung === rung ? memo.at : Date.now() })
+      return result
+    } catch (error) {
+      // The remembered plain request is refused by a canonical gateway: the backend behind
+      // this route changed (a legacy route follows whichever gateway is active). Ask afresh.
+      if (remembered && rung === 2 && String(error?.message ?? error ?? '').includes('invalid_params')) {
+        remembered = false
+        sessionListRungs.delete(key)
+        rung = 0
+        continue
+      }
+      const next = nextSessionListRung(rung, error)
+      if (next === null) {
+        sessionListRungs.delete(key)
+        throw error
+      }
+      remembered = false
+      rung = next
+    }
+  }
+}
+
 // One definition for the Timeline's session list, shared by the Timeline and the
 // prefetch that warms it when the Navigator opens (same key, same fetch).
 function sessionListQuery(route) {
   return {
     queryKey: queryKey('sessions', route),
-    queryFn: () => requestForRoute(route, 'session.list', { limit: SESSIONS_LIMIT }),
+    queryFn: () => fetchSessionList(route),
     enabled: Boolean(route),
     refetchInterval: 15000,
     staleTime: 5000
@@ -644,7 +751,6 @@ const segActive =
   'shrink-0 rounded-md px-2.5 py-1 text-[0.75rem] font-medium bg-(--ui-accent) text-(--ui-bg-primary)'
 const segIdle =
   'shrink-0 rounded-md px-2.5 py-1 text-[0.75rem] font-medium text-(--ui-text-secondary) hover:bg-(--chrome-action-hover)'
-
 function IconOr({ icon, glyph }) {
   const Cmp = icons?.[icon]
   return Cmp ? jsx(Cmp, { className: 'h-3.5 w-3.5 shrink-0' }) : jsx('span', { className: 'text-xs shrink-0', children: glyph })

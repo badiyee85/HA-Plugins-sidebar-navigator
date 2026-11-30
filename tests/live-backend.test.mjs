@@ -22,12 +22,15 @@ import {
   fetchSessionMessages,
   renameSession,
   requestForRoute,
+  resetSessionListWire,
+  sessionListQuery,
   selectionAtom,
   selectionFor,
   withStoredSession
 } from '../desktop-plugin/desktop/plugin.js'
 import { host, resetRouteMocks, setRouteMockHandler } from './sdk-stub.mjs'
-import { liveBackendAvailable, startGateway } from './live/gateway.mjs'
+import { liveBackendAvailable, runLivePython, startGateway } from './live/gateway.mjs'
+import { canonicalBackend } from './session-list-backends.mjs'
 
 const route = { connectionId: '__legacy_active__', mode: 'legacy', profile: 'default', targetProfile: 'default' }
 const available = liveBackendAvailable()
@@ -239,5 +242,58 @@ test('a project session starts in the project folder even when the profile sets 
   } finally {
     resetRouteMocks()
     await named.stop()
+  }
+})
+
+// The Timeline asks for `session.list` the canonical way first. The standalone
+// gateway refuses that at admission, so the real refusal must be the one the plugin
+// recognises, and the plain request after it must return the stored sessions.
+test('the Timeline loads from the real standalone gateway after its refusal of the canonical request', { skip }, async () => {
+  resetRouteMocks()
+  resetSessionListWire()
+  const ids = await seed(3)
+  const asked = []
+  const refusals = []
+  setRouteMockHandler(async (method, params) => {
+    asked.push(params)
+    const response = await gw.raw(method, params)
+    if (response.error) refusals.push(response.error.message)
+    if (response.error) throw new Error(response.error.message)
+    return response.result
+  })
+  const result = await sessionListQuery(route).queryFn()
+  assert.ok(ids.every(id => result.sessions.some(row => row.id === id)), 'the seeded stored sessions are listed')
+  assert.deepEqual(asked.map(params => Object.keys(params)), [['scope', 'picker', 'limit'], ['limit']])
+  assert.match(refusals[0], /^invalid params for session\.list: scope:/, 'the real gateway names the field the plugin keys on')
+  assert.equal(refusals.length, 1)
+
+  asked.length = 0
+  await sessionListQuery(route).queryFn()
+  assert.deepEqual(asked.map(params => Object.keys(params)), [['limit']], 'the next refresh does not ask the canonical way again')
+})
+
+// The canonical gateway is hosted, so it cannot run here. What it ADMITS can: replay
+// every parameter set the plugin sends through its real contract and handler checks.
+test('every session.list request the plugin sends to a canonical gateway passes the real canonical validators', { skip }, async () => {
+  const sent = []
+  for (const options of [{ stored: 700 }, { stored: 450, picker: false }]) {
+    const backend = canonicalBackend(options)
+    resetRouteMocks()
+    resetSessionListWire()
+    setRouteMockHandler(backend.handler)
+    await sessionListQuery(route).queryFn()
+    sent.push(...backend.calls)
+  }
+  const unique = [...new Map(sent.map(params => [JSON.stringify(params), params])).values()]
+  assert.ok(unique.length >= 4, `exercised the first page, later pages and the no-picker rung (${unique.length})`)
+
+  // The request the Timeline used to send must be refused, or the check below proves nothing.
+  const oldRequest = { limit: 500 }
+  const report = JSON.parse(runLivePython('canonical_contract.py', [JSON.stringify([oldRequest, ...unique])]))
+  assert.equal(report[0].handler_refusal, 'invalid_params', 'the canonical gateway refuses the old request')
+
+  for (const entry of report.slice(1)) {
+    assert.deepEqual(entry.contract_problems, [], JSON.stringify(entry.params))
+    assert.equal(entry.handler_refusal, null, `refused: ${JSON.stringify(entry.params)}`)
   }
 })
