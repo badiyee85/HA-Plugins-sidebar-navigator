@@ -1,3 +1,4 @@
+import { recordHook } from './hook-counter.mjs'
 const makeAtom = value => ({ get: () => value, set: next => { value = next } })
 export const ROUTES_AREA = 'routes'
 export const SIDEBAR_NAV_AREA = 'sidebar'
@@ -92,5 +93,11 @@ let queryMock = null
 export function setQueryMock(handler) {
   queryMock = handler
 }
-export const useQuery = options => (queryMock ? queryMock(options) : { status: 'pending', data: null })
-export const useValue = value => value?.get?.() ?? value
+export const useQuery = options => {
+  recordHook('useQuery')
+  return queryMock ? queryMock(options) : { status: 'pending', data: null }
+}
+export const useValue = value => {
+  recordHook('useValue', value)
+  return value?.get?.() ?? value
+}
