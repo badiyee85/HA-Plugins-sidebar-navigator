@@ -10,6 +10,8 @@
 // They need a Hermes checkout with a working Python (see tests/live/gateway.mjs).
 // When none is found they SKIP with a reason instead of passing silently.
 import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import test, { after, before } from 'node:test'
 import {
   bulkMutate,
@@ -182,8 +184,17 @@ test('the Navigator list calls return the shapes the plugin reads', { skip }, as
 
 test('creating a session in a project and in Home works, and the project one lands in that directory', { skip }, async () => {
   useBackend()
+  const created = []
+  setRouteMockHandler(async (method, params) => {
+    const result = await gw.call(method, params)
+    if (method === 'session.create') created.push({ params, result })
+    return result
+  })
   const inProject = await createSessionInProject({ id: 'p', label: 'Var', path: '/var' }, route)
   assert.ok(inProject, 'a stored session id came back')
+  assert.equal(created.length, 1)
+  assert.equal(created[0].params.cwd_explicit, true, 'the real backend accepts the deliberate-pick flag')
+  assert.equal(created[0].result.info.cwd, '/var', 'and the session starts in the project folder')
   assert.equal(host.lastOpenedSession?.sessionId, inProject, 'and it was opened')
   const live = (await gw.call('session.active_list', {})).sessions.find(s => s.session_key === inProject)
   if (live) await gw.call('session.close', { session_id: live.id })
@@ -191,4 +202,42 @@ test('creating a session in a project and in Home works, and the project one lan
   const home = await createSessionInProject({ id: '__home__', isNoProject: true, label: 'Home' }, route)
   assert.ok(home && home !== inProject, 'Home creates a different session')
   assert.match(host.lastNotification.message, /Started new session in Home/)
+})
+
+// A named profile that configures its own terminal.cwd used to win over the
+// project folder the Navigator sent, because a bare cwd counts as an inherited
+// default. Desktop adds `profile` to the calls of a profile a shared gateway
+// serves (store/gateway.ts, requestGatewayForAgent), which is how this is reached.
+const TMP_ROOT = '/tmp'
+const profileSkip = skip || (existsSync(TMP_ROOT) ? false : `${TMP_ROOT} is not available for a throwaway Hermes root`)
+
+test('a project session starts in the project folder even when the profile sets another terminal.cwd', { skip: profileSkip }, async () => {
+  // Named profiles resolve under <hermes root>/profiles; a home below ~/.hermes would resolve to the real root.
+  const named = await startGateway({ tmpRoot: TMP_ROOT })
+  try {
+    const profileHome = path.join(named.home, 'profiles', 'work')
+    const profileWorkspace = path.join(named.home, 'profile-workspace')
+    const projectFolder = path.join(named.home, 'project-folder')
+    for (const dir of [profileHome, profileWorkspace, projectFolder]) mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(profileHome, 'config.yaml'), `terminal:\n  cwd: ${profileWorkspace}\n`)
+
+    // The fixture must be able to show the defect, or the assertion below proves nothing.
+    const bare = await named.call('session.create', { cwd: projectFolder, profile: 'work' })
+    assert.equal(bare.info.cwd, profileWorkspace, 'without cwd_explicit the profile workspace wins')
+
+    resetRouteMocks()
+    const created = []
+    setRouteMockHandler(async (method, params) => {
+      const result = await named.call(method, method === 'session.create' ? { ...params, profile: 'work' } : params)
+      if (method === 'session.create') created.push(result)
+      return result
+    })
+    const id = await createSessionInProject({ id: 'p', label: 'Project', path: projectFolder }, route)
+    assert.ok(id, 'a stored session id came back')
+    assert.equal(created.length, 1)
+    assert.equal(created[0].info.cwd, projectFolder, 'the Navigator session starts in the project folder')
+  } finally {
+    resetRouteMocks()
+    await named.stop()
+  }
 })

@@ -2050,22 +2050,45 @@ async function createSessionInProject(targetProject, route) {
   const label = targetProject?.isNoProject || !targetProject
     ? 'Home'
     : (targetProject.label || targetProject.name || targetProject.id)
+  let newId = null
   try {
     const targetCwd = resolveProjectCwd(targetProject)
+    if (targetProject && !targetProject.isNoProject && !targetCwd) {
+      throw new Error('Project has no folder or repository path; cannot start a project session.')
+    }
     const params = {}
     if (targetCwd !== null) {
       params.cwd = targetCwd
+      // A deliberate pick: without this flag the backend treats the folder as an
+      // inherited default and lets a named profile's own terminal.cwd win.
+      params.cwd_explicit = true
     }
-    const result = await mutateForRoute(route, 'session.create', params)
-    const newId = result?.stored_session_id || result?.session_key || result?.session_id
+    const result = await createSessionOnRoute(route, params)
+    newId = result?.stored_session_id || result?.session_key || result?.session_id
     if (!newId) throw new Error('Create session did not return a session id')
     invalidateRoute(route)
     await openSessionForRoute(route, newId, 'in-place')
     host.notify({ kind: 'success', message: `Started new session in ${label}` })
     return newId
   } catch (err) {
-    host.notifyError?.(err, `Failed to create session in ${label}`)
+    host.notifyError?.(err, newId
+      ? `Session ${newId} was created in ${label}, but could not be opened`
+      : `Failed to create session in ${label}`)
     throw err
+  }
+}
+
+// A backend older than `cwd_explicit` rejects the whole create at admission, so
+// its handler never ran and one resend without the field cannot make a second
+// session. Those backends always honoured the folder they were sent.
+async function createSessionOnRoute(route, params) {
+  try {
+    return await mutateForRoute(route, 'session.create', params)
+  } catch (error) {
+    const message = String(error?.message ?? error ?? '')
+    if (!params.cwd_explicit || !message.includes('invalid params for session.create: cwd_explicit:')) throw error
+    const { cwd_explicit: _dropped, ...compatible } = params
+    return mutateForRoute(route, 'session.create', compatible)
   }
 }
 
@@ -2507,7 +2530,7 @@ function SessionRow({ session, focused, project, allProjects, route }) {
               jsx(ContextMenuSeparator, {}),
               // Fast-path: New session in this project (if within project)
               (project && !project.isNoProject) ? jsxs(ContextMenuItem, {
-                onSelect: () => void createSessionInProject(project, route),
+                onSelect: () => void createSessionInProject(project, route).catch(() => {}),
                 children: [
                   jsx(Codicon, { name: 'add', size: '0.875rem' }),
                   jsx('span', { children: `New session in ${project.label || project.name || project.id}` })
@@ -2837,7 +2860,7 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
         title: `New session in ${projectLabel}`,
         onClick: (e) => {
           e.stopPropagation()
-          void createSessionInProject(project, route)
+          void createSessionInProject(project, route).catch(() => {})
         },
         children: [
           jsx(Codicon, { name: 'add', size: '0.75rem' }),
@@ -2880,7 +2903,7 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
             children: [
               // Fast-path: New session in this project
               jsxs(ContextMenuItem, {
-                onSelect: () => void createSessionInProject(project, route),
+                onSelect: () => void createSessionInProject(project, route).catch(() => {}),
                 children: [
                   jsx(Codicon, { name: 'add', size: '0.875rem' }),
                   jsx('span', { children: `New session in ${projectLabel}` })
