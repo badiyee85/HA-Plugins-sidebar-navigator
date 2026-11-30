@@ -7,7 +7,7 @@
 - **Primary Lane:** `badiyee85`
 - **Target Surface:** Hermes Desktop App (`desktop-plugins/ha-sidebar-navigator/plugin.js`)
 
-## Features (v0.9.2)
+## Features (v0.9.3)
 - Complete project session lists without the 3-item truncation (up to 2,000 sessions per project).
 - Search across all projects and sessions (title, preview, ID).
 - Projects view and chronological Timeline view.
@@ -23,6 +23,11 @@
 ## Backend contract (verified against the real gateway)
 - Stored session ids (what the Navigator lists) are rejected with `4001 session not found` by calls that act on a *live* session: `session.title`, `session.history`, `session.branch`. The plugin therefore goes through `withStoredSession`: borrow the live handle from `session.active_list` if the session is already open, otherwise `session.resume` (lazy) it, do the work, and `session.close` it. It never closes a handle it did not open, because resuming an already-open session returns the user's own runtime id.
 - Branch uses `session.branch_stored` with `parent_session_id`. Archive, delete, move and create accept stored ids directly.
+- `session.list` (the Timeline) is answered on two wires. The standalone gateway takes `{limit}` and returns stored sessions. The canonical gateway (hosted and shared backends, `gateway/session_controls.py`) returns only OPEN sessions unless `scope: 'stored'` is sent, refuses a `limit` above 200 (`invalid_params`) and pages with `cursor` / `next_cursor`; `picker: true` adds `preview`, `cwd` and `pinned`, which the rows show. `fetchSessionList` therefore asks in three rungs: `{scope:'stored', picker:true}` paged by 200 up to 500 rows, then the same without `picker`, then the plain `{limit: 500}`.
+  - It moves down only on a refusal of the FIRST request: `invalid params for session.list: scope:` from a standalone gateway (it names the first unknown key, so `scope` stays the first key), or the bare canonical `invalid_params`, which on the first request can only mean `picker`. A gateway from before Hermes checked request fields (before 2026-09-14) ignores `scope` and answers a plain list without a `scope`: that is treated as the standalone wire too. A refusal on a later page is shown, never retried.
+  - The rung that worked is remembered per route for 5 minutes, counted from its first success, so a standalone gateway is not refused on every 15 s refresh. A remembered plain request that a canonical gateway refuses (a legacy route follows whichever gateway is active) is asked again the canonical way at once.
+  - A paged answer that is not `scope: 'stored'` is refused, rows are de-duplicated by id across pages, and paging stops after 10 pages. Cursors are offsets, so a session archived between two pages can hide one row until the next refresh; a canonical refresh costs up to 3 sequential requests.
+  - `tests/live-backend.test.mjs` replays every parameter set sent to a canonical gateway through the real canonical contract and the real `list_sessions` handler (`tests/live/canonical_contract.py`). Not covered: the canonical stored reader itself (stubbed there) and whether the plugin's row actions (`session.resume` and the rest) accept canonical row ids.
 - Starting a session in a project (`createSessionInProject`) sends `cwd` together with `cwd_explicit: true`. Without the flag the backend treats the folder as an inherited default, and a named profile that sets its own `terminal.cwd` (reached when a shared gateway serves that profile and Desktop adds `profile` to the call) starts the session in that workspace instead of the project. A backend older than the flag rejects the whole create at admission (`invalid params for session.create: cwd_explicit: ...`, handler never ran), so the plugin resends once without it; those backends always honoured `cwd`. A project with no folder or repository path shows an error and starts nothing, instead of opening a session in the default place under a success notice.
 - `tests/live-backend.test.mjs` exercises every one of these against the real gateway handlers in a throwaway `HERMES_HOME` (`tests/live/`). It skips, with a reason, when no Hermes checkout with a working Python is found; set `HERMES_AGENT_DIR` / `HERMES_AGENT_PYTHON` to point at one. Mocked tests cannot catch this class of bug; keep adding a live test for any new backend call.
 
@@ -45,11 +50,14 @@
 - The Navigator prefetches the Timeline's session list (`prefetchTimeline`, same definition as the Timeline via `sessionListQuery`) when a profile is selected, so switching to Timeline shows rows at once. The prefetch is one fetch and adds no poll.
 - Measured backend cost on a real store: `session.list` 8-43 ms, `projects.tree` 17-112 ms, `profiles.list` 18-546 ms. The plugin-side harness (fake host, 400 ms roster stand-in) went from 461 ms to 60 ms for a Timeline click, with the roster lookup moved off the critical path. Not yet timed in the live app.
 
+## Theme and styling
+- The app's stylesheet is built from the app's own source, so a utility class that only this plugin uses may produce no CSS. Colours that matter are set inline from theme variables. The active segment of the Projects / Timeline tabs and the profile chips (`segmentProps`) uses `--ui-control-active-background` (fallback `--chrome-action-hover`) with `--ui-text-primary`, like the sidebar's active row. The old accent fill with the inherited text colour gave about 3:1 contrast on the default light theme and 2.5:1 on a dark one; the new pair is about 12:1 (computed from Desktop's token formulas, not measured on screen). A ticked `SelectBox` wears the same tint with an accent tick. Surfaces that name `--ui-bg-subtle` (the tab track, the bulk toolbar, the WebUI-style project card, the search input) have no fill in this Desktop, which defines no such token; they are left as they are.
+
 ## Registration surfaces
 - Left-rail pane (`navigator-pane`), full page route `/navigator`, sidebar nav item, and command-palette action *Sidebar Navigator: Open All Projects & Sessions*.
 
 ## Tests
-- Run from repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs` (142 tests: 131 against stubbed Desktop objects, 11 against the real Hermes gateway). The stubs record every hook call (`tests/hook-counter.mjs`), so a component that calls a hook conditionally (`SessionRow` once did) fails `tests/session-row-hooks.test.mjs`.
+- Run from repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs` (165 tests: 152 against stubbed Desktop objects, 13 against the real Hermes gateway). The stubs record every hook call (`tests/hook-counter.mjs`), so a component that calls a hook conditionally (`SessionRow` once did) fails `tests/session-row-hooks.test.mjs`.
 
 ## Catalog pin
 - Authoritative pin lives upstream in `NousResearch/hermes-agent/plugin-catalog/ha-sidebar-navigator.yaml`. `plugin-catalog/ha-sidebar-navigator.yaml` here is a local reference copy and may lag the upstream pin.
