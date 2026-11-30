@@ -48,9 +48,13 @@ export function liveBackendAvailable() {
   return existsSync(path.join(AGENT_DIR, 'tui_gateway', 'server.py')) && Boolean(getPython())
 }
 
-export async function startGateway() {
+// `tmpRoot` picks the directory the throwaway HERMES_HOME is created in. Hermes
+// finds named profiles under `<hermes root>/profiles`, and a home below `~/.hermes`
+// (which is where TMPDIR points on a Hermes host) resolves to the REAL root, so a
+// test that seeds a named profile passes a root outside it.
+export async function startGateway({ tmpRoot } = {}) {
   if (!liveBackendAvailable()) return null
-  const home = mkdtempSync(path.join(process.env.TMPDIR || tmpdir(), 'ha-nav-live-'))
+  const home = mkdtempSync(path.join(tmpRoot || process.env.TMPDIR || tmpdir(), 'ha-nav-live-'))
   const child = spawn(getPython(), [path.join(HERE, 'gateway_bridge.py')], {
     env: { ...process.env, HERMES_HOME: home, HERMES_AGENT_DIR: AGENT_DIR, HERMES_DISABLE_LAZY_INSTALLS: '1', PYTHONUNBUFFERED: '1' },
     stdio: ['pipe', 'pipe', 'pipe']
