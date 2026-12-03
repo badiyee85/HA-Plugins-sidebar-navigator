@@ -1,6 +1,6 @@
 name: ha-sidebar-navigator
 version: "0.9.3"
-description: "Full-power sidebar navigator & uncapped project/session explorer for Hermes Desktop. Bypasses the 3-session overview cap with searchable, scrollable project trees and timeline view."
+description: "Session tags, saved views, bulk actions and a Timeline for the Hermes Desktop sidebar. Maintenance mode: the official Desktop now lifts the 3-session project preview itself."
 author: "badiyee85"
 homepage: "https://github.com/badiyee85/HA-Plugins-sidebar-navigator"
 provides_tools: []
