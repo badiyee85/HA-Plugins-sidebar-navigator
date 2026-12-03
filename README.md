@@ -2,18 +2,28 @@
 
 ![Hermes Sidebar Navigator](docs/images/banner.png)
 
-Full-power project and session navigator for **Hermes Desktop**. Bypasses the default 3-session sidebar overview limit and gives you smooth, scrollable, searchable access to all conversations.
+Session tools for **Hermes Desktop** that the official sidebar does not have: colour-coded **tags**, **saved views**, bulk actions and a flat newest-first **Timeline**.
+
+> **Status: maintenance mode (since v0.9.3, 2026-12-03).** Hermes Desktop now lifts the 3-session project preview itself (the "show all sessions" control, added 2026-09-09). This plugin no longer claims to fix that. We add no new features. We fix only what breaks when Desktop updates.
 
 ---
 
-## The Problem
-In Hermes Desktop, the default sidebar project view limits previews to **3 sessions** per project (`PROJECT_PREVIEW_COUNT = 3`). As your project grows to dozens or hundreds of sessions, older sessions are hidden and impossible to browse or scroll without tedious search terms.
+## What this plugin adds
+| Feature | Official Desktop | This plugin |
+|---|---|---|
+| Show all sessions in a project | Yes (filter menu) | Yes (also inner-scrolling, up to 2,000) |
+| Session tags and tag filter | No | Yes |
+| Saved views | No | Yes |
+| Bulk select with tag, move, archive, delete | No | Yes (overlaps the catalogue plugin `finder`) |
+| Flat newest-first Timeline | No | Yes |
 
-## The Solution: Sidebar Navigator
-**Sidebar Navigator** is a lightweight, contribution-driven edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
+Checked against Hermes `main` on 2026-12-01. Re-check this table before any new work.
+
+## How it works
+**Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
 
 **Browse**
-- **No 3-Session Cap:** Retrieves complete project trees and queries `projects.project_sessions` up to 2,000 sessions per project.
+- **Full project trees:** Retrieves complete project trees and queries `projects.project_sessions` up to 2,000 sessions per project.
 - **Inner-Scrolling Project Cards:** Each project shows its full session count and an inner-scrollable list.
 - **Projects & Timeline Modes:** Grouped project trees, or a flat newest-first timeline of recent chats.
 - **Profile Browsing:** A *Browse profile* selector lets you explore any profile's (and connection's) projects and sessions, not just the active one. Falls back to the active profile on older Hermes Desktop builds, and shows the real backend reason when a profile fails to load.

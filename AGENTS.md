@@ -3,11 +3,17 @@
 Local operating contract for `HA-Plugins-sidebar-navigator`.
 
 ## Purpose & Mission
-`HA-Plugins-sidebar-navigator` is a dedicated desktop navigation and exploration plugin for Hermes Agent Desktop. It addresses the default 3-session preview cap in the desktop sidebar overview, providing:
+`HA-Plugins-sidebar-navigator` is a dedicated desktop navigation and exploration plugin for Hermes Agent Desktop. It was started to fix the 3-session preview cap. Upstream fixed that on 2026-09-09, so the plugin is now in **maintenance mode** (see below). It still provides:
 1. **Full Project Session Access:** Uncapped, inner-scrolling sessions per project via `projects.tree` and `projects.project_sessions`.
 2. **Instant Search & Filter:** Real-time fuzzy/text search across session titles and preview snippets.
 3. **Multi-View Modes:** Toggle seamlessly between Projects View (grouped by repository/project) and Chronological Sessions View (all sessions ordered newest-first).
 4. **Seamless Navigation:** Deep-links directly to `#/<sessionId>` via the official `host.navigate` interface.
+
+## Maintenance mode (2026-12-03)
+- Do not add features. Fix only what breaks when Hermes Desktop updates.
+- Before any change, check upstream `main` and the plugin catalogue for the same feature. Record the result.
+- Unique value: tags, saved views, Timeline. If Badi does not use them, retire the plugin.
+- Value test (all three must pass): a gap exists, someone uses it weekly, the upkeep is low.
 
 ## GitHub Lane & Identity
 - **Repository:** `badiyee85/HA-Plugins-sidebar-navigator`

@@ -7,8 +7,11 @@
 - **Primary Lane:** `badiyee85`
 - **Target Surface:** Hermes Desktop App (`desktop-plugins/ha-sidebar-navigator/plugin.js`)
 
+## Status
+**Maintenance mode (2026-12-03).** No new features. Unique value: tags, saved views, Timeline. Fix only breakage from Desktop updates. Retire if Badi does not use tags or saved views (open question on the Shared Pad).
+
 ## Features (v0.9.3)
-- Complete project session lists without the 3-item truncation (up to 2,000 sessions per project).
+- Complete project session lists in one inner-scrolling card (up to 2,000 sessions per project). Official Desktop also lifts its 3-item preview now, so this is no longer a differentiator.
 - Search across all projects and sessions (title, preview, ID).
 - Projects view and chronological Timeline view.
 - Profile/connection browsing via the *Browse profile* selector, with legacy single-profile fallback and surfaced backend error reasons.
