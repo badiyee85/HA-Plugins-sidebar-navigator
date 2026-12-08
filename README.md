@@ -2,22 +2,28 @@
 
 ![Hermes Sidebar Navigator](docs/images/banner.png)
 
-Session tools for **Hermes Desktop** that the official sidebar does not have: colour-coded **tags**, **saved views**, bulk actions and a flat newest-first **Timeline**.
+Session tools for **Hermes Desktop**: colour-coded tags, saved views, bulk actions and a flat newest-first Timeline.
 
-> **Status: maintenance mode (since v0.9.3, 2026-12-03).** Hermes Desktop now lifts the 3-session project preview itself (the "show all sessions" control, added 2026-09-09). This plugin no longer claims to fix that. We add no new features. We fix only what breaks when Desktop updates.
+> **Status: retired (2026-12-09).** Hermes Desktop v1.0.0 now does most of what this plugin did. The plugin is being removed from the Hermes plugin catalogue and gets no more updates. If you installed it, please use the official sidebar instead. Your installed copy keeps working until a Desktop update breaks it. See [SHELVED.md](SHELVED.md) for the reasons and for what you lose.
 
 ---
 
-## What this plugin adds
-| Feature | Official Desktop | This plugin |
-|---|---|---|
-| Show all sessions in a project | Yes (filter menu) | Yes (also inner-scrolling, up to 2,000) |
-| Session tags and tag filter | No | Yes |
-| Saved views | No | Yes |
-| Bulk select with tag, move, archive, delete | No | Yes (overlaps the catalogue plugin `finder`) |
-| Flat newest-first Timeline | No | Yes |
+## What to use instead
+| What you did with this plugin | Official Desktop v1.0.0 |
+|---|---|
+| Show all sessions in a project | "Show all sessions" in the sidebar |
+| See a flat newest-first list (Timeline) | "Ungroup sessions", then sort by Updated |
+| Filter | Filter menu: date, profile, project, status, pull-request state |
+| Sort | Updated, created, status, tokens, cost, or manual order |
+| Pin and archive | Built in |
+| Browse another profile | Profile rail, and "All profiles" in the filter menu (classic sidebar) |
+| Colour a session | Session menu, then Appearance |
+| Tags | Not in Desktop yet. Requested upstream (issue #44140, open). |
+| Saved views | Not in Desktop yet. Upstream PR #86196 is open. |
+| Bulk select, archive and delete | Not in Desktop yet. Upstream PR #162102 is open. |
+| Export a session as JSON, start a session in a chosen folder | Not checked |
 
-Checked against Hermes `main` on 2026-12-01. Re-check this table before any new work.
+We read the Hermes v1.0.0 source on 2026-12-09. We did not test every item in the running app.
 
 ## How it works
 **Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
