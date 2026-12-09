@@ -4,20 +4,23 @@
 
 Session tools for **Hermes Desktop** that the official sidebar does not have: colour-coded **tags**, **saved views**, bulk actions and a flat newest-first **Timeline**.
 
-> **Status: maintenance mode (since v0.9.3, 2026-12-03).** Hermes Desktop now lifts the 3-session project preview itself (the "show all sessions" control, added 2026-09-09). This plugin no longer claims to fix that. We add no new features. We fix only what breaks when Desktop updates.
+> **Status: maintenance mode (since v0.9.3, 2026-12-03).** Hermes Desktop now lifts the 3-session project preview itself (the "show all sessions" control, added 2026-09-09). This plugin no longer claims to fix that. We add no new features until the re-scope below starts. We fix only what breaks when Desktop updates.
 
 ---
 
 ## What this plugin adds
-| Feature | Official Desktop | This plugin |
+| Feature | Official Desktop v1.0.0 | This plugin |
 |---|---|---|
-| Show all sessions in a project | Yes (filter menu) | Yes (also inner-scrolling, up to 2,000) |
-| Session tags and tag filter | No | Yes |
+| Show all sessions in a project | Yes, in both shells | Yes (also inner-scrolling, up to 2,000) |
+| Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | Yes, the **Timeline**, for one profile at a time |
+| Flat recents across all agents in one panel | Classic shell only | No |
+| Session tags and tag filter | No (requests and a stale pull request exist upstream) | Yes |
 | Saved views | No | Yes |
-| Bulk select with tag, move, archive, delete | No | Yes (overlaps the catalogue plugin `finder`) |
-| Flat newest-first Timeline | No | Yes |
+| Bulk select with tag, move, archive, delete | No (open pull request #162102) | Yes (overlaps the catalogue plugin `finder`) |
 
-Checked against Hermes `main` on 2026-12-01. Re-check this table before any new work.
+Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
+
+> **Next re-scope (planned, not built):** an "All agents, recent" panel for the default shell. It must load on open and must not poll every profile.
 
 ## How it works
 **Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
