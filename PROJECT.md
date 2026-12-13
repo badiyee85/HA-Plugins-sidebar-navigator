@@ -8,12 +8,13 @@
 - **Target Surface:** Hermes Desktop App (`desktop-plugins/ha-sidebar-navigator/plugin.js`)
 
 ## Status
-**Maintenance mode (2026-12-03).** No new features. Unique value: tags, saved views, Timeline. Fix only breakage from Desktop updates. Retire if Badi does not use tags or saved views (open question on the Shared Pad).
+**Maintenance mode (2026-12-03), with one exception (Badi, 2026-12-13): the All agents tab and the Timeline order fix (v0.10.0).** Everything else: no new features; fix only breakage from Desktop updates. Unique value: All agents list, tags, saved views, Timeline. Retire if Badi does not use them. Catalogue pin: PR NousResearch/hermes-agent#169264 (v0.10.0, `44ee8e9`).
 
-## Features (v0.9.3)
+## Features (v0.10.0)
+- **All agents tab (v0.10):** one newest-activity-first list of chats across every agent (`AllRecentBrowser`, `fetchAllRecent`). First tab when `host.listPersistedSessions` exists, otherwise the plugin opens on Projects. No bulk select, saved views or New session in this tab (they are per agent).
 - Complete project session lists in one inner-scrolling card (up to 2,000 sessions per project). Official Desktop also lifts its 3-item preview now, so this is no longer a differentiator.
 - Search across all projects and sessions (title, preview, ID).
-- Projects view and chronological Timeline view.
+- Projects view and the Timeline (one profile, newest *activity* first since v0.10; it sorted by creation time before).
 - Profile/connection browsing via the *Browse profile* selector, with legacy single-profile fallback and surfaced backend error reasons.
 - Direct navigation to any session; expandable / collapsible project blocks.
 - Live session status dots and profile identity badges (v0.4–0.5).
@@ -33,6 +34,15 @@
   - `tests/live-backend.test.mjs` replays every parameter set sent to a canonical gateway through the real canonical contract and the real `list_sessions` handler (`tests/live/canonical_contract.py`). Not covered: the canonical stored reader itself (stubbed there) and whether the plugin's row actions (`session.resume` and the rest) accept canonical row ids.
 - Starting a session in a project (`createSessionInProject`) sends `cwd` together with `cwd_explicit: true`. Without the flag the backend treats the folder as an inherited default, and a named profile that sets its own `terminal.cwd` (reached when a shared gateway serves that profile and Desktop adds `profile` to the call) starts the session in that workspace instead of the project. A backend older than the flag rejects the whole create at admission (`invalid params for session.create: cwd_explicit: ...`, handler never ran), so the plugin resends once without it; those backends always honoured `cwd`. A project with no folder or repository path shows an error and starts nothing, instead of opening a session in the default place under a success notice.
 - `tests/live-backend.test.mjs` exercises every one of these against the real gateway handlers in a throwaway `HERMES_HOME` (`tests/live/`). It skips, with a reason, when no Hermes checkout with a working Python is found; set `HERMES_AGENT_DIR` / `HERMES_AGENT_PYTHON` to point at one. Mocked tests cannot catch this class of bug; keep adding a live test for any new backend call.
+
+## All agents: backend contract (v0.10)
+- Source: `host.listPersistedSessions(route, { profile: 'all', limit: 500 })`, one call per connection (`recentSources`; a legacy active route is passed as `null`). The host calls `GET /api/profiles/sessions` with `order=created`, `archived=exclude`, `min_messages=0`; the source primary reads `state.db` directly, so no agent gateway is dialled and nothing polls. Query key `[ha-sidebar-navigator, 'all-recent', <catalogue key>]`, stale after 30 s, refreshed on open and Refresh.
+- The host caps a read at 500 rows **ordered by creation time**. A chat created long ago and resumed today can fall outside the window. `fetchAllRecent` returns `capped` (a machine that returned a full page) and the panel says so. This limit belongs to the host call, not to this plugin.
+- Rows carry `profile`, `started_at`, `last_active`, `message_count`, `source`, `archived`. Kept: not archived, `message_count > 0`, source not in `kanban`, `tool`, `oneshot`, `cron`. Sorted by `last_active` (fall back to `started_at`). Rows are de-duplicated by connection and id. A row whose profile is not in the route catalogue is counted (`unroutable`), not shown, because its actions could not be routed.
+- A machine that fails is reported by name while the others still show; all machines failing is an error, not an empty list.
+- Timeline order: the standalone gateway's `session.list` sends no activity time but answers newest activity first, so `orderByRecency` keeps the gateway's order unless rows carry `last_active_at` or `last_active`. Rows show the age of last activity (`sessionRecency`).
+- Tests: `tests/all-recent.test.mjs` (mock host), and in `tests/live-backend.test.mjs` the real standalone `session.list` order and the real `/api/profiles/sessions` handler (`tests/live/profiles_sessions_contract.py`, with `touch` support in `tests/live/gateway_bridge.py`). Mutation-checked: restoring the `started_at` sort, reading once per profile, or dropping the final sort each fails a named test.
+- Not verified: the tab in the Electron window on a remote Desktop, and a Desktop older than v1.0.0.
 
 ## Persistence & host boundaries (v0.8.1)
 - Navigator state (tags, pins, colours, unread) is stored only in `ctx.storage`, keyed per profile route. No raw `localStorage` writes and no synthetic `StorageEvent`s. The single remaining `localStorage` access is a one-time read-and-delete that imports tags saved by pre-0.8.1 builds.
