@@ -2,9 +2,9 @@
 
 ![Hermes Sidebar Navigator](docs/images/banner.png)
 
-Session tools for **Hermes Desktop** that the official sidebar does not have: colour-coded **tags**, **saved views**, bulk actions and a flat newest-first **Timeline**.
+Session tools for **Hermes Desktop** that the official sidebar does not have: one flat list of the newest chats from **all agents**, colour-coded **tags**, **saved views**, bulk actions and a per-agent **Timeline**.
 
-> **Status: maintenance mode (since v0.9.3, 2026-12-03).** Hermes Desktop now lifts the 3-session project preview itself (the "show all sessions" control, added 2026-09-09). This plugin no longer claims to fix that. We add no new features until the re-scope below starts. We fix only what breaks when Desktop updates.
+> **Status (2026-12-13, v0.10.0):** the maintenance freeze is lifted for one scope: **All agents** (below) and the Timeline order fix. Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
 
 ---
 
@@ -12,20 +12,20 @@ Session tools for **Hermes Desktop** that the official sidebar does not have: co
 | Feature | Official Desktop v1.0.0 | This plugin |
 |---|---|---|
 | Show all sessions in a project | Yes, in both shells | Yes (also inner-scrolling, up to 2,000) |
-| Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | Yes, the **Timeline**, for one profile at a time |
-| Flat recents across all agents in one panel | Classic shell only | No |
+| Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | Yes: **All agents** (every agent) and the **Timeline** (one profile), both newest activity first |
+| Flat recents across all agents in one panel | Classic shell only | **Yes, the new `All agents` tab (v0.10)** |
 | Session tags and tag filter | No (requests and a stale pull request exist upstream) | Yes |
 | Saved views | No | Yes |
 | Bulk select with tag, move, archive, delete | No (open pull request #162102) | Yes (overlaps the catalogue plugin `finder`) |
 
 Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
 
-> **Next re-scope (planned, not built):** an "All agents, recent" panel for the default shell. It must load on open and must not poll every profile.
-
 ## How it works
 **Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
 
 **Browse**
+- **All agents, recent (v0.10):** one flat list of the newest chats from every agent, newest activity first, each row tagged with its agent. It needs a Desktop that has `host.listPersistedSessions` (v1.0.0 and later). It makes **one read per machine** straight from `state.db`: it never dials an agent's gateway and it never polls (it refreshes when you open it, press Refresh, or when the data is 30 seconds old). The host reads the 500 newest-*created* chats per machine, so a chat created long ago and resumed today may be missing; the panel says so when a machine returns a full page. Archived chats, empty chats and worker/cron sessions are left out, as in the official recents. Bulk select and saved views belong to one agent, so they are off in this tab.
+- **Timeline order (v0.10):** the Timeline now keeps newest *activity* first. Before, it sorted by the time a chat was created, so a chat you resumed today sank below newer, quieter ones.
 - **Full project trees:** Retrieves complete project trees and queries `projects.project_sessions` up to 2,000 sessions per project.
 - **Inner-Scrolling Project Cards:** Each project shows its full session count and an inner-scrollable list.
 - **Projects & Timeline Modes:** Grouped project trees, or a flat newest-first timeline of recent chats.
@@ -62,7 +62,7 @@ Click **Navigator** in the left sidebar menu (or press `Cmd/Ctrl + K` and search
 Projects are listed with their folder badges, session counts, and expandable conversation lists. 
 
 ### 3. Filter, Tag, or Switch to Timeline
-Use the search bar to filter across all projects simultaneously, click tags in the tag bar to narrow further, or toggle **Timeline** to see every conversation newest-first.
+Use the search bar to filter across all projects simultaneously, click tags in the tag bar to narrow further, or switch the tab: **All agents** (newest chats from every agent), **Projects**, or **Timeline** (one profile, newest activity first).
 
 ### 4. Act on Sessions
 Select several at once with the checklist button for bulk tag, move, archive, or delete.

@@ -36,6 +36,10 @@ def seed(spec):
             db.append_message(s["id"], "user" if i % 2 == 0 else "assistant", f"message {i} of {s['id']}")
         if s.get("title"):
             db.set_session_title(s["id"], s["title"])
+    # `touch`: ids that get one more message AFTER every session above exists, so their last
+    # activity is newer than sessions that were created later.
+    for sid in spec.get("touch", []):
+        db.append_message(sid, "user", "back again")
     return {"seeded": len(spec.get("sessions", []))}
 
 

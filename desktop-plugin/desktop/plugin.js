@@ -52,6 +52,7 @@ export {
   TagPill,
   WhereDialog,
   SessionRow,
+  AllRecentBrowser,
   ProjectCard,
   NavigatorShell,
   ProfileSelector,
@@ -93,6 +94,13 @@ export {
   closeNavigatorPage,
   fetchProjectList,
   prefetchTimeline,
+  activityOf,
+  sessionRecency,
+  orderByRecency,
+  recentSources,
+  fetchAllRecent,
+  keepRecentRow,
+  ALL_RECENT_LIMIT,
   sessionListQuery,
   resetSessionListWire,
   ROUTE_CATALOG_TTL_MS,
@@ -645,7 +653,112 @@ function prefetchTimeline(route, client = queryClient) {
   void Promise.resolve(client.prefetchQuery({ queryKey: key, queryFn, staleTime })).catch(() => {})
 }
 
-const viewAtom = atom('projects')
+// ── Recency ──────────────────────────────────────────────────────────────────
+// "Recent" means last activity, not the moment a chat was created: a chat resumed
+// today belongs at the top. Rows carry the time as `last_active_at` (canonical
+// picker rows) or `last_active` (persisted-session rows). The standalone gateway's
+// session.list sends neither, but it answers newest-activity first, so without a
+// time the order it gave is kept. Sorting those rows by `started_at` buried every
+// resumed chat under newer, quieter ones.
+function activityOf(session) {
+  const value = Number(session?.last_active_at ?? session?.last_active)
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function sessionRecency(session) {
+  return activityOf(session) || Number(session?.started_at) || 0
+}
+
+function orderByRecency(rows) {
+  const list = Array.isArray(rows) ? [...rows] : []
+  if (!list.some(activityOf)) return list
+  return list
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => sessionRecency(b.row) - sessionRecency(a.row) || a.index - b.index)
+    .map(entry => entry.row)
+}
+
+// ── All agents, recent ───────────────────────────────────────────────────────
+// One flat newest-first list across every agent, for Desktop's default shell, which
+// has none. It reads `host.listPersistedSessions(route, { profile: 'all' })`: ONE
+// request per machine that the source reads straight from state.db, so no agent's
+// gateway is dialled and nothing polls (the query refreshes on open, on Refresh and
+// when its data is stale). The host asks for the newest-created rows and caps one
+// read at 500, so a chat created long ago and resumed today can fall outside it:
+// the panel says so when a machine returns a full page.
+const ALL_RECENT_LIMIT = 500
+const ALL_RECENT_STALE_MS = 30 * 1000
+// Sources the official recents leave out (workers, tool runs, one-shot runs, cron).
+const ALL_RECENT_HIDDEN_SOURCES = new Set(['kanban', 'tool', 'oneshot', 'cron'])
+const ALL_RECENT_UNSUPPORTED = 'all_recent_unsupported'
+
+// One read per machine (connection). A legacy active route has no descriptor: the host reads it with null.
+function recentSources(routes) {
+  const sources = new Map()
+  for (const route of normalizeRoutes(routes)) {
+    if (sources.has(route.connectionId)) continue
+    sources.set(route.connectionId, { connectionId: route.connectionId, route: isLegacyRoute(route) ? null : route })
+  }
+  return [...sources.values()]
+}
+
+function recentRouteFor(routes, connectionId, profile) {
+  const name = text(profile) || 'default'
+  return normalizeRoutes(routes).find(route => route.connectionId === connectionId && route.profile === name) || null
+}
+
+function keepRecentRow(row) {
+  if (!row || row.id == null || row.archived) return false
+  if ((row.message_count ?? 0) <= 0) return false
+  return !ALL_RECENT_HIDDEN_SOURCES.has(text(row.source).toLowerCase())
+}
+
+async function fetchAllRecent(routes, transportHost = host) {
+  if (typeof transportHost?.listPersistedSessions !== 'function') {
+    const unsupported = new Error('“All agents” needs a newer Hermes Desktop (it reads sessions across agents with listPersistedSessions).')
+    unsupported.code = ALL_RECENT_UNSUPPORTED
+    throw unsupported
+  }
+  const sources = recentSources(routes)
+  const settled = await Promise.allSettled(
+    sources.map(source => transportHost.listPersistedSessions(source.route, { profile: 'all', limit: ALL_RECENT_LIMIT }))
+  )
+  const rows = []
+  const errors = []
+  const capped = []
+  const seen = new Set()
+  let unroutable = 0
+  settled.forEach((outcome, index) => {
+    const source = sources[index]
+    if (outcome.status === 'rejected') {
+      errors.push({ connectionId: source.connectionId, message: text(outcome.reason?.message ?? outcome.reason) || 'read failed' })
+      return
+    }
+    const sessions = Array.isArray(outcome.value?.sessions) ? outcome.value.sessions : []
+    if (sessions.length >= ALL_RECENT_LIMIT) capped.push(source.connectionId)
+    for (const session of sessions) {
+      if (!keepRecentRow(session)) continue
+      const route = recentRouteFor(routes, source.connectionId, session.profile)
+      // A chat whose agent is not in the catalogue cannot be opened or changed from here.
+      if (!route) {
+        unroutable += 1
+        continue
+      }
+      const key = rowKey(route, session.id)
+      if (seen.has(key)) continue
+      seen.add(key)
+      rows.push({ session, route })
+    }
+  })
+  if (errors.length === sources.length && sources.length > 0) {
+    throw new Error(errors[0].message)
+  }
+  rows.sort((a, b) => sessionRecency(b.session) - sessionRecency(a.session))
+  return { rows, errors, capped, unroutable }
+}
+
+// The all-agents list is the front door when this Desktop can read it; older builds open on Projects.
+const viewAtom = atom(typeof host?.listPersistedSessions === 'function' ? 'all' : 'projects')
 const queryAtom = atom('')
 const browseStateAtom = atom({ manual: false, selected: null, unavailable: null })
 // Stand-in for a Desktop that has no focused-busy flag, so SessionRow can read
@@ -692,8 +805,10 @@ function invalidateRoute(route) {
 }
 
 function setView(view) {
-  if (view === 'sessions' || view === 'projects') {
+  if (view === 'sessions' || view === 'projects' || view === 'all') {
     viewAtom.set(view)
+    // Bulk selection belongs to one agent; the all-agents list has none.
+    if (view === 'all') setSelectMode(false)
   }
 }
 
@@ -2436,7 +2551,7 @@ function SessionRow({ session, focused, project, allProjects, route }) {
   const owner = focusedOwner()
   const isCurrent = focused && focusedOnRoute(owner, route, focusAtom.get(), session.id)
   const tokenStr = formatTokens((session.input_tokens || 0) + (session.output_tokens || 0))
-  const ageStr = timeAgo(session.started_at)
+  const ageStr = timeAgo(sessionRecency(session))
   const meta = [tokenStr !== '0' ? tokenStr : null, ageStr].filter(Boolean).join(' · ')
 
   const [renameOpen, setRenameOpen] = useState(false)
@@ -2834,13 +2949,14 @@ function SessionBrowser({ route }) {
 
   const allProjects = treeQuery.data?.projects || []
   const rawSessions = listQuery.data?.sessions ?? []
-  const filtered = rawSessions
-    .filter((s) => (s.message_count ?? 0) > 0)
-    .filter((s) => {
-      const sTags = tagsMap[s.id] || []
-      return matchesSessionFilter(s, q, sTags)
-    })
-    .sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0))
+  const filtered = orderByRecency(
+    rawSessions
+      .filter((s) => (s.message_count ?? 0) > 0)
+      .filter((s) => {
+        const sTags = tagsMap[s.id] || []
+        return matchesSessionFilter(s, q, sTags)
+      })
+  )
   const selectedIds = new Set(selectionFor(selection, route))
   const visibleSelectedCount = filtered.filter(s => selectedIds.has(s.id)).length
 
@@ -2873,6 +2989,78 @@ function SessionBrowser({ route }) {
             jsx(SessionRow, { session: s, focused: s.id === currentId, allProjects, route }, rowKey(route, s.id))
           ),
           jsx(ShowMoreButton, { total: filtered.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
+        ]
+      })
+    ]
+  })
+}
+
+// ── All agents, recent ───────────────────────────────────────────────────────
+
+const ALL_RECENT_KEY = [ID, 'all-recent']
+
+function refreshAllRecent() {
+  queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
+}
+
+function describeAllRecentNotes({ errors = [], capped = [], unroutable = 0 } = {}) {
+  const notes = []
+  for (const failure of errors) notes.push(`Couldn’t read ${failure.connectionId}: ${failure.message}`)
+  if (capped.length) {
+    notes.push('Reads the 500 newest-created chats per machine; a chat created earlier and resumed today may be missing.')
+  }
+  if (unroutable) notes.push(`${unroutable} chat${unroutable === 1 ? '' : 's'} from an agent Navigator cannot reach ${unroutable === 1 ? 'is' : 'are'} not shown.`)
+  return notes
+}
+
+function AllRecentBrowser({ routes }) {
+  const [shown, setShown] = useState(ROW_PAGE_SIZE)
+  useValue(tagsRevisionAtom)
+  const q = useValue(queryAtom).trim()
+  const currentId = useValue(focusAtom)
+  const catalogKey = normalizeRoutes(routes).map(routeKey).sort().join('|')
+
+  const recentQuery = useQuery({
+    queryKey: [...ALL_RECENT_KEY, catalogKey],
+    queryFn: () => fetchAllRecent(routes),
+    enabled: Boolean(catalogKey),
+    staleTime: ALL_RECENT_STALE_MS
+  })
+
+  const tagMaps = new Map()
+  const tagsFor = (route, id) => {
+    const key = routeKey(route)
+    if (!tagMaps.has(key)) tagMaps.set(key, tagsMapFor(route))
+    return tagMaps.get(key)[id] || []
+  }
+  const rows = (recentQuery.data?.rows ?? []).filter(({ session, route }) =>
+    matchesSessionFilter(session, q, tagsFor(route, session.id))
+  )
+  const notes = recentQuery.data ? describeAllRecentNotes(recentQuery.data) : []
+
+  return jsxs('div', {
+    className: 'flex min-h-0 flex-1 flex-col overflow-hidden',
+    children: [
+      jsx('div', {
+        className: `${hintStyle} px-3 py-1`,
+        children: !catalogKey
+          ? 'Loading agents…'
+          : recentQuery.status === 'pending'
+            ? 'Loading recent chats…'
+            : recentQuery.status === 'error'
+              ? text(recentQuery.error?.message) || 'Couldn’t load recent chats. Try refresh.'
+              : `${rows.length} recent chat${rows.length === 1 ? '' : 's'} · all agents`
+      }),
+      notes.length
+        ? jsx('div', { className: `${hintStyle} px-3 pb-1`, role: 'status', children: notes.join(' ') })
+        : null,
+      jsx('div', {
+        className: 'min-h-0 flex-1 overflow-y-auto px-1.5 pb-3',
+        children: [
+          ...rows.slice(0, shown).map(({ session, route }) =>
+            jsx(SessionRow, { session, focused: session.id === currentId, allProjects: [], route }, rowKey(route, session.id))
+          ),
+          jsx(ShowMoreButton, { total: rows.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
         ]
       })
     ]
@@ -3280,6 +3468,7 @@ function NavigatorShell({ onClose } = {}) {
   const whereOpen = Boolean(whereState?.open)
   const selection = useValue(selectionAtom)
   const selectMode = Boolean(selection?.active)
+  const isAll = view === 'all'
 
   // Warm the Timeline as soon as a profile is chosen, so the switch is instant.
   const selectedRouteKey = routeKey(selectedRoute)
@@ -3313,7 +3502,7 @@ function NavigatorShell({ onClose } = {}) {
           })
         ]
       }) : null,
-      jsx(ProfileSelector, { catalog, activeRoute }),
+      isAll ? null : jsx(ProfileSelector, { catalog, activeRoute }),
       jsxs('div', {
         className: 'flex flex-col gap-2 border-b border-(--ui-stroke-secondary) p-2.5',
         children: [
@@ -3325,6 +3514,13 @@ function NavigatorShell({ onClose } = {}) {
                 children: [
                   jsx('button', {
                     type: 'button',
+                    ...segmentProps(isAll),
+                    title: 'The newest chats from every agent, one list',
+                    onClick: () => setView('all'),
+                    children: 'All agents'
+                  }),
+                  jsx('button', {
+                    type: 'button',
                     ...segmentProps(view === 'projects'),
                     onClick: () => setView('projects'),
                     children: 'Projects'
@@ -3332,6 +3528,7 @@ function NavigatorShell({ onClose } = {}) {
                   jsx('button', {
                     type: 'button',
                     ...segmentProps(view === 'sessions'),
+                    title: 'The chats of the profile chosen below, newest activity first',
                     onClick: () => setView('sessions'),
                     children: 'Timeline'
                   })
@@ -3343,16 +3540,16 @@ function NavigatorShell({ onClose } = {}) {
                   jsx('button', {
                     type: 'button',
                     className: chipBtn + (selectMode ? ' border-(--ui-accent) text-(--ui-accent)' : ''),
-                    disabled: !selectedRoute,
+                    disabled: !selectedRoute || isAll,
                     'aria-pressed': selectMode,
-                    title: selectMode ? 'Exit select mode' : 'Select sessions for bulk actions',
+                    title: isAll ? 'Bulk actions work on one agent: pick Projects or Timeline' : selectMode ? 'Exit select mode' : 'Select sessions for bulk actions',
                     onClick: () => setSelectMode(!selectMode),
                     children: jsx(Codicon, { name: 'checklist', size: '0.875rem' })
                   }),
                   jsx('button', {
                     type: 'button',
                     className: chipBtn,
-                    disabled: !selectedRoute,
+                    disabled: !selectedRoute || isAll,
                     title: 'New session (choose location)',
                     onClick: () => openWhereDialog(selectedRoute),
                     children: jsx(Codicon, { name: 'add', size: '0.875rem' })
@@ -3360,9 +3557,9 @@ function NavigatorShell({ onClose } = {}) {
                   jsx('button', {
                     type: 'button',
                     className: chipBtn,
-                    disabled: !selectedRoute,
-                    title: selectedRoute ? `Refresh ${routeLabel(selectedRoute)}` : 'Choose a profile first',
-                    onClick: () => selectedRoute && invalidateRoute(selectedRoute),
+                    disabled: !isAll && !selectedRoute,
+                    title: isAll ? 'Refresh recent chats from all agents' : selectedRoute ? `Refresh ${routeLabel(selectedRoute)}` : 'Choose a profile first',
+                    onClick: () => (isAll ? refreshAllRecent() : selectedRoute && invalidateRoute(selectedRoute)),
                     children: jsx(IconOr, { icon: 'RefreshCw', glyph: '↻' })
                   })
                 ]
@@ -3376,10 +3573,10 @@ function NavigatorShell({ onClose } = {}) {
             onChange: (e) => queryAtom.set(e.target.value),
             className: 'w-full rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-2.5 py-1 text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-quaternary) focus:border-(--ui-accent)'
           }),
-          jsx(SavedViewsBar, { route: selectedRoute }, routeKey(selectedRoute) || 'no-route')
+          isAll ? null : jsx(SavedViewsBar, { route: selectedRoute }, routeKey(selectedRoute) || 'no-route')
         ]
       }),
-      selectMode && selectedRoute ? jsx(BulkBar, { route: selectedRoute }, routeKey(selectedRoute)) : null,
+      selectMode && selectedRoute && !isAll ? jsx(BulkBar, { route: selectedRoute }, routeKey(selectedRoute)) : null,
       jsx(WhereDialog, {
         open: whereOpen,
         onOpenChange: (val) => {
@@ -3395,11 +3592,13 @@ function NavigatorShell({ onClose } = {}) {
             asChild: true,
             children: jsx('div', {
               className: 'min-h-0 flex flex-1 flex-col overflow-hidden',
-              children: selectedRoute
-                ? (view === 'projects'
-                    ? jsx(ProjectBrowser, { route: selectedRoute }, routeKey(selectedRoute))
-                    : jsx(SessionBrowser, { route: selectedRoute }, routeKey(selectedRoute)))
-                : jsx('div', { className: `${hintStyle} p-3`, children: catalog.error || 'Choose a profile to browse.' })
+              children: isAll
+                ? jsx(AllRecentBrowser, { routes: catalog.routes }, 'all-recent')
+                : selectedRoute
+                  ? (view === 'projects'
+                      ? jsx(ProjectBrowser, { route: selectedRoute }, routeKey(selectedRoute))
+                      : jsx(SessionBrowser, { route: selectedRoute }, routeKey(selectedRoute)))
+                  : jsx('div', { className: `${hintStyle} p-3`, children: catalog.error || 'Choose a profile to browse.' })
             })
           }),
           jsxs(ContextMenuContent, {
@@ -3482,7 +3681,21 @@ export default {
       }
     })
 
-    // 4. Command Palette Action (Cmd/Ctrl + K)
+    // 4. Command Palette Actions (Cmd/Ctrl + K)
+    ctx.register({
+      id: 'palette-open-all-recent',
+      area: PALETTE_AREA,
+      data: {
+        id: 'navigator.all-recent',
+        label: 'Sidebar Navigator: Recent Chats From All Agents',
+        keywords: ['recent', 'recents', 'all', 'agents', 'profiles', 'latest', 'navigator'],
+        action: 'navigator.all-recent',
+        run: () => {
+          setView('all')
+          host.navigate('/navigator')
+        }
+      }
+    })
     ctx.register({
       id: 'palette-open-navigator',
       area: PALETTE_AREA,

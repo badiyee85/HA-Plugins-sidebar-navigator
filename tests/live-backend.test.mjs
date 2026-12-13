@@ -19,7 +19,9 @@ import {
   branchSession,
   createSessionInProject,
   fetchProjectList,
+  fetchAllRecent,
   fetchSessionMessages,
+  orderByRecency,
   renameSession,
   requestForRoute,
   resetSessionListWire,
@@ -296,4 +298,36 @@ test('every session.list request the plugin sends to a canonical gateway passes 
     assert.deepEqual(entry.contract_problems, [], JSON.stringify(entry.params))
     assert.equal(entry.handler_refusal, null, `refused: ${JSON.stringify(entry.params)}`)
   }
+})
+
+test('the real gateway lists a resumed old chat first; sorting by started_at would bury it', { skip }, async () => {
+  useBackend()
+  // Created first, resumed last: newest activity, oldest start.
+  const prefix = `rc${++counter}-`
+  const [resumed, quiet] = [`${prefix}old`, `${prefix}new`]
+  await gw.seed({ sessions: [{ id: resumed, title: 'resumed', cwd: '/tmp', messages: 2 }, { id: quiet, title: 'quiet', cwd: '/tmp', messages: 2 }], touch: [resumed] })
+  const rows = (await listed()).filter(s => [resumed, quiet].includes(s.id))
+  assert.deepEqual(rows.map(s => s.id), [resumed, quiet], 'the gateway answers newest activity first')
+  assert.ok(rows[0].started_at <= rows[1].started_at, 'while the resumed chat started earlier')
+  assert.deepEqual(orderByRecency(rows).map(s => s.id), [resumed, quiet], 'the plugin keeps that order')
+  const byStart = [...rows].sort((a, b) => (b.started_at ?? 0) - (a.started_at ?? 0)).map(s => s.id)
+  assert.deepEqual(byStart, [quiet, resumed], 'the old started_at sort would have flipped it')
+})
+
+test('All agents reads the real /api/profiles/sessions rows and puts the chat resumed last on top', { skip }, async () => {
+  const report = JSON.parse(runLivePython('profiles_sessions_contract.py'))
+  assert.deepEqual(report.errors, [])
+  const legacy = profile => ({ connectionId: '__legacy_active__', mode: 'legacy', profile, targetProfile: profile })
+  const calls = []
+  const h = {
+    listPersistedSessions: async (r, options) => { calls.push({ r, options }); return { sessions: report.sessions } },
+    request: async () => { throw new Error('no gateway dial') },
+    requestProfile: async () => { throw new Error('no gateway dial') }
+  }
+  const result = await fetchAllRecent([legacy('default'), legacy('tabby')], h)
+  assert.equal(calls.length, 1, 'one read for both agents')
+  assert.deepEqual(result.rows.map(r => r.session.id), ['default-old', 'tabby-chat', 'default-new'])
+  assert.deepEqual(result.rows.map(r => r.route.profile), ['default', 'tabby', 'default'])
+  // The host asks order=created: the handler's own order is not the recency order.
+  assert.deepEqual(report.sessions.map(r => r.id), ['tabby-chat', 'default-new', 'default-old'])
 })
