@@ -10,7 +10,8 @@ Local operating contract for `HA-Plugins-sidebar-navigator`.
 4. **Seamless Navigation:** Deep-links directly to `#/<sessionId>` via the official `host.navigate` interface.
 
 ## Maintenance mode (2026-12-03)
-- Do not add features. Fix only what breaks when Hermes Desktop updates.
+- Exception (Badi, 2026-12-13): the "All agents, recent" tab and the Timeline order fix (v0.10.0). Upstream main was re-checked on 2026-12-13 (origin/main 49b097db1c): the default shell still has no flat all-agents recents list.
+- Otherwise: do not add features. Fix only what breaks when Hermes Desktop updates.
 - Before any change, check upstream `main` and the plugin catalogue for the same feature. Record the result.
 - Unique value: tags, saved views, Timeline. If Badi does not use them, retire the plugin.
 - Value test (all three must pass): a gap exists, someone uses it weekly, the upkeep is low.
