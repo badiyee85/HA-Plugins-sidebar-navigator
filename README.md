@@ -12,13 +12,12 @@ Session tools for **Hermes Desktop** that the official sidebar does not have: on
 | Feature | Official Desktop v1.0.0 | This plugin |
 |---|---|---|
 | Show all sessions in a project | Yes, in both shells | Yes (also inner-scrolling, up to 2,000) |
-| Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | Yes: **All agents** (every agent) and the **Timeline** (one profile), both newest activity first |
-| Flat recents across all agents in one panel | Classic shell only | **Yes, the new `All agents` tab (v0.10)** |
+| Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | **Yes (v0.10):** the **All agents** tab (every agent, one list) and the **Timeline** (one profile). Both put the newest *activity* first. |
 | Session tags and tag filter | No (requests and a stale pull request exist upstream) | Yes |
 | Saved views | No | Yes |
 | Bulk select with tag, move, archive, delete | No (open pull request #162102) | Yes (overlaps the catalogue plugin `finder`) |
 
-Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
+Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-13 (`49b097db1c`) by commit titles only: none of the 38 sidebar commits since 2026-12-09 mentions a flat or all-agents recents list. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
 
 ## How it works
 **Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
@@ -28,7 +27,7 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-check this table be
 - **Timeline order (v0.10):** the Timeline now keeps newest *activity* first. Before, it sorted by the time a chat was created, so a chat you resumed today sank below newer, quieter ones.
 - **Full project trees:** Retrieves complete project trees and queries `projects.project_sessions` up to 2,000 sessions per project.
 - **Inner-Scrolling Project Cards:** Each project shows its full session count and an inner-scrollable list.
-- **Projects & Timeline Modes:** Grouped project trees, or a flat newest-first timeline of recent chats.
+- **Three tabs:** **All agents** (every agent, newest first), **Projects** (grouped project trees) and **Timeline** (one profile, newest activity first). On a Desktop without `host.listPersistedSessions` the All agents tab shows a plain message and the plugin opens on Projects.
 - **Profile Browsing:** A *Browse profile* selector lets you explore any profile's (and connection's) projects and sessions, not just the active one. Falls back to the active profile on older Hermes Desktop builds, and shows the real backend reason when a profile fails to load.
 - **One-Click Jump:** Direct navigation to `#/<sessionId>` in the main conversation workspace.
 
@@ -54,11 +53,12 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-check this table be
 ## How It Works (Step-by-Step)
 
 ### 1. Launch Navigator
-Click **Navigator** in the left sidebar menu (or press `Cmd/Ctrl + K` and search for *"Sidebar Navigator"*).
+Click **Navigator** in the left sidebar menu (or press `Cmd/Ctrl + K` and search for *"Sidebar Navigator"*). The command **Sidebar Navigator: Recent Chats From All Agents** opens it on the All agents tab.
 
 ![Navigator Interface](docs/images/navigator-panel.png)
 
 ### 2. Browse by Project
+(The first tab is **All agents**. Choose **Projects** for this view.)
 Projects are listed with their folder badges, session counts, and expandable conversation lists. 
 
 ### 3. Filter, Tag, or Switch to Timeline
@@ -92,8 +92,12 @@ Press `Cmd/Ctrl + K` in Hermes Desktop and run **Reload desktop plugins**.
 
 ---
 
+## Screenshots
+The images under `docs/images/` were taken before v0.10.0 and do not show the All agents tab.
+
 ## Architecture & Compatibility
 - **Runtime:** Native ESM loaded by Hermes Desktop via `@hermes/plugin-sdk`.
+- **Versions:** see [CHANGELOG.md](CHANGELOG.md). The catalogue entry (`plugin-catalog/ha-sidebar-navigator.yaml`) is a reference copy of the pin on `NousResearch/hermes-agent`; it names an earlier commit because a file cannot hold its own commit hash.
 - **Styling:** Adheres strictly to Hermes host theme tokens (`var(--ui-text-*)`, `var(--ui-bg-*)`, `var(--chrome-action-hover)`).
 - **Security:** Zero self-updating code; pure client-side view layer.
 - **License:** MIT.
