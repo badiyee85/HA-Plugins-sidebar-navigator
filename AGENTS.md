@@ -41,6 +41,23 @@ This project complies strictly with the curated Hermes Plugin Catalog standards 
 - **Imports:** Restricted strictly to `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`.
 - **Data Layer:** Uses the unified React Query client via `useQuery` to avoid redundant background poll loops.
 
+## Release and documentation flow
+A code change is not finished until the docs describe it. Follow this order for every change that alters behaviour, a backend call, a version or the disclosure.
+1. **Same change, same commit.** Put the docs update in the commit that changes the behaviour (or in the same pull request). Do not leave docs for "later": the history then shows code and docs together, and a revert takes both.
+2. **Write in Conventional Commits.** Use `feat:`, `fix:`, `docs:`, `chore:`. One logical change per commit. Mark a breaking change with `!` and a `BREAKING CHANGE:` line.
+3. **Update these files, as far as the change touches them:**
+   - `desktop-plugin/plugin.yaml`: version (semantic: fix = patch, feature = minor) and description.
+   - `CHANGELOG.md`: a new top entry, `## X.Y.Z (YYYY-MM-DD)`, with Added, Changed, Fixed, Disclosure lines.
+   - `PROJECT.md`: the `## Features (vX.Y.Z)` heading and the backend contract section.
+   - `README.md`: the feature list, the comparison table and any step that changed. Every "official Desktop" claim names its shell and the commit it was checked against.
+   - `plugin-catalog/ha-sidebar-navigator.yaml`: the reference copy (version, description, disclosure). It cannot hold its own commit hash, so its `sha` names the previous pinned commit.
+4. **Run the gate.** `node --loader ./tests/loader.mjs --test tests/*.test.mjs`. `tests/docs-in-sync.test.mjs` fails when the manifest version, CHANGELOG, PROJECT.md or the catalogue copy disagree.
+5. **Push the repository first** (plain `git push`; never force-push published history). Then read the remote back: `git fetch` and compare `git rev-parse HEAD origin/main`.
+6. **Tag the release** on the exact commit you will pin: `git tag -a vX.Y.Z -m "..."` and `git push origin vX.Y.Z`.
+7. **Update the catalogue** (a version bump only): open a one-file PR on `NousResearch/hermes-agent` that changes `version`, `sha` and the banner URL to the pushed commit. Use the noreply author address. Keep the disclosure true to the code.
+8. **Docs-only follow-up** is allowed after the fact, as a separate `docs:` commit on top. It does not move the catalogue pin unless the marketplace page text must change.
+9. **Check what stays stale** and say so in the docs: screenshots, and any claim about the official Desktop that you did not re-check.
+
 ## Testing Contract
 - Run everything from the repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs`.
 - Mocked-host tests (`tests/*.test.mjs`) prove what the plugin sends; `tests/live-backend.test.mjs` proves the real Hermes gateway accepts it. Any new backend RPC needs a live test, and a UI-visible feature needs one mutation check (break the behaviour, watch a named test fail, restore).
