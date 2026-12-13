@@ -2,6 +2,11 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 0.10.1 (2026-12-13)
+- Fixed: the **All agents** tab showed a chat twice when two machines each run an agent with the same name (for example a Mac and a remote Hermes that both have `default`). Desktop answers an all-profiles read with the chats of every connection it has open, so each machine's read returned the other machine's chats. The copy filed under the wrong machine opened the chat on the wrong backend. Each row now goes to the machine named in its own `connection_id`, and a chat is listed once.
+- Fixed: the "N chats from an agent Navigator cannot reach" count no longer counts one chat once for every read that returned it. It counted the other machine's chats as unreachable.
+- Disclosure: the catalogue description now says that one read can return the chats of every connection Desktop has open.
+
 ## 0.10.0 (2026-12-13)
 - Added: **All agents** tab, one newest-activity-first list of chats from every agent. One read per machine through `host.listPersistedSessions`; no agent gateway is opened and nothing polls.
 - Added: command palette entry **Sidebar Navigator: Recent Chats From All Agents**.

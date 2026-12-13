@@ -165,6 +165,61 @@ test('All agents: a Desktop without listPersistedSessions says so plainly', asyn
   await assert.rejects(fetchAllRecent([legacy('default')], {}), error => error.code === 'all_recent_unsupported' && /newer Hermes Desktop/.test(error.message))
 })
 
+// Desktop answers `profile: 'all'` with the union of EVERY connected gateway (Electron's
+// mergeRemoteProfileSessions), not just the machine the read was addressed to. Rows that
+// came from another gateway carry `connection_id`; the primary's own rows may carry none.
+// Two machines that both run a `default` agent therefore each return the other's chats.
+const local = profile => ({ connectionId: 'local', mode: 'local', profile, targetProfile: profile })
+const brainRoute = profile => ({ connectionId: 'brain', mode: 'remote', profile, targetProfile: profile })
+
+test('All agents: a union read returns every machine\'s chats; each chat shows once, under its own machine', async () => {
+  const routes = [local('default'), brainRoute('default'), brainRoute('clover')]
+  const ownBrainRows = [row('b-default', 'default', 400), row('b-clover', 'clover', 300)]
+  const macRow = row('mac-chat', 'default', 100, { connection_id: 'local' })
+  const h = persistedHost({
+    // Read addressed to "This device": the brain's chats come back tagged with the brain.
+    local: { sessions: [...ownBrainRows.map(r => ({ ...r, connection_id: 'brain' })), macRow] },
+    // Read addressed to the brain: its own chats come back untagged.
+    brain: { sessions: [...ownBrainRows, macRow] }
+  })
+  const result = await fetchAllRecent(routes, h)
+  assert.deepEqual(result.rows.map(r => r.session.id), ['b-default', 'b-clover', 'mac-chat'], 'one row per chat')
+  const owner = Object.fromEntries(result.rows.map(r => [r.session.id, `${r.route.connectionId}/${r.route.profile}`]))
+  assert.deepEqual(owner, { 'b-default': 'brain/default', 'b-clover': 'brain/clover', 'mac-chat': 'local/default' })
+  assert.equal(result.unroutable, 0, 'a chat read through the wrong machine is not "unreachable"')
+})
+
+test('All agents: a chat from an agent outside the catalogue is counted once per chat, however many reads return it', async () => {
+  const routes = [local('default'), brainRoute('default')]
+  const ghost = row('ghost', 'retired', 50, { connection_id: 'brain' })
+  const h = persistedHost({
+    local: { sessions: [row('a', 'default', 90, { connection_id: 'brain' }), ghost] },
+    brain: { sessions: [row('a', 'default', 90), { ...ghost, connection_id: undefined }] }
+  })
+  const result = await fetchAllRecent(routes, h)
+  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['brain:a'])
+  assert.equal(result.unroutable, 1)
+})
+
+test('All agents: a union read that lists only the other machine\'s chats still shows them when the owner\'s own read failed', async () => {
+  const routes = [local('default'), brainRoute('default')]
+  const h = persistedHost({
+    local: { sessions: [row('b1', 'default', 70, { connection_id: 'brain' })] },
+    brain: new Error('offline')
+  })
+  const result = await fetchAllRecent(routes, h)
+  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['brain:b1'])
+  assert.deepEqual(result.errors, [{ connectionId: 'brain', message: 'offline' }])
+})
+
+test('All agents: a legacy catalogue keeps rows on the route that was read', async () => {
+  // The legacy active route stands for whatever backend the window is on; tags do not apply.
+  const h = persistedHost({ __legacy_active__: { sessions: [row('x', 'default', 5, { connection_id: 'local' })] } })
+  const result = await fetchAllRecent([legacy('default')], h)
+  assert.deepEqual(result.rows.map(r => r.route.connectionId), ['__legacy_active__'])
+  assert.equal(result.unroutable, 0)
+})
+
 test('recentSources keeps one source per machine', () => {
   const sources = recentSources([legacy('a'), legacy('b'), remote('a'), remote('b')])
   assert.deepEqual(sources.map(s => s.connectionId), ['__legacy_active__', 'brain'])

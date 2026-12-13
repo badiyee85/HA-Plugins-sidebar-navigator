@@ -713,6 +713,18 @@ function keepRecentRow(row) {
   return !ALL_RECENT_HIDDEN_SOURCES.has(text(row.source).toLowerCase())
 }
 
+// Which machine owns a row. Desktop answers `profile: 'all'` with the union of EVERY
+// connected gateway (Electron's mergeRemoteProfileSessions), so a read addressed to one
+// machine also returns the others' chats. A row from another gateway carries that
+// gateway's registry id as `connection_id`; the primary's own rows may carry none, and
+// then the machine that was read owns them. Trusting the read instead of the tag filed a
+// chat under every machine that returned it (the same chat twice, one copy on the wrong
+// machine). A legacy route has no registry id, so there the tag does not apply.
+function recentOwnerOf(session, readConnectionId) {
+  if (readConnectionId === LEGACY_ACTIVE_CONNECTION) return readConnectionId
+  return text(session?.connection_id) || readConnectionId
+}
+
 async function fetchAllRecent(routes, transportHost = host) {
   if (typeof transportHost?.listPersistedSessions !== 'function') {
     const unsupported = new Error('“All agents” needs a newer Hermes Desktop (it reads sessions across agents with listPersistedSessions).')
@@ -727,7 +739,7 @@ async function fetchAllRecent(routes, transportHost = host) {
   const errors = []
   const capped = []
   const seen = new Set()
-  let unroutable = 0
+  const lost = new Set()
   settled.forEach((outcome, index) => {
     const source = sources[index]
     if (outcome.status === 'rejected') {
@@ -738,10 +750,12 @@ async function fetchAllRecent(routes, transportHost = host) {
     if (sessions.length >= ALL_RECENT_LIMIT) capped.push(source.connectionId)
     for (const session of sessions) {
       if (!keepRecentRow(session)) continue
-      const route = recentRouteFor(routes, source.connectionId, session.profile)
+      const owner = recentOwnerOf(session, source.connectionId)
+      const route = recentRouteFor(routes, owner, session.profile)
       // A chat whose agent is not in the catalogue cannot be opened or changed from here.
+      // Each such chat is counted once, however many reads returned it.
       if (!route) {
-        unroutable += 1
+        lost.add(`${owner}\u0000${session.id}`)
         continue
       }
       const key = rowKey(route, session.id)
@@ -754,7 +768,7 @@ async function fetchAllRecent(routes, transportHost = host) {
     throw new Error(errors[0].message)
   }
   rows.sort((a, b) => sessionRecency(b.session) - sessionRecency(a.session))
-  return { rows, errors, capped, unroutable }
+  return { rows, errors, capped, unroutable: lost.size }
 }
 
 // The all-agents list is the front door when this Desktop can read it; older builds open on Projects.
