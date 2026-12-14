@@ -53,7 +53,7 @@ A code change is not finished until the docs describe it. Follow this order for 
    - `plugin-catalog/ha-sidebar-navigator.yaml`: the reference copy (version, description, disclosure). It cannot hold its own commit hash, so its `sha` names the previous pinned commit.
 4. **Run the gate.** `node --loader ./tests/loader.mjs --test tests/*.test.mjs`. `tests/docs-in-sync.test.mjs` fails when the manifest version, CHANGELOG, PROJECT.md or the catalogue copy disagree.
 5. **Push the repository first** (plain `git push`; never force-push published history). Then read the remote back: `git fetch` and compare `git rev-parse HEAD origin/main`.
-6. **Tag the release** on the exact commit you will pin: `git tag -a vX.Y.Z -m "..."` and `git push origin vX.Y.Z`. Tags v0.9.3 and v0.10.0 are on GitHub. The shared pre-push guard scans only commits not yet on the remote (and the tag message and tagger) for a new ref.
+6. **Tag the release** on the exact commit you will pin: `git tag -a vX.Y.Z -m "..."` and `git push origin vX.Y.Z`. Tags v0.9.3, v0.10.0 and v0.10.1 are on GitHub. The shared pre-push guard scans only commits not yet on the remote (and the tag message and tagger) for a new ref.
 7. **Update the catalogue** (a version bump only): open a one-file PR on `NousResearch/hermes-agent` that changes `version`, `sha` and the banner URL to the pushed commit. Use the noreply author address. Keep the disclosure true to the code.
 8. **Docs-only follow-up** is allowed after the fact, as a separate `docs:` commit on top. It does not move the catalogue pin unless the marketplace page text must change.
 9. **Check what stays stale** and say so in the docs: screenshots, and any claim about the official Desktop that you did not re-check.
