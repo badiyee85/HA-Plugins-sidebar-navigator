@@ -2,6 +2,13 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 0.11.0 (2026-12-15)
+- Added: **Live activity summary bar** (`LiveActivityBar`) inside Navigator showing the active agent's live state at a glance: chats waiting on you (`N needs you`), turns in progress (`N running`), quiet turns silent 5+ minutes (`N quiet`), running subagents (`N subagents`), background terminal processes (`N bg`), and concurrent live sessions in gateway memory (`N live`). Labels the polled agent when browsing **All agents** or another profile.
+- Added: **Title-suffix status icons** (`SessionStatusIcons`) on session rows for the active agent: **needs you** (`bell-dot` in warning ink when a turn is waiting for your decision or answer), **quiet** (`clock` when a working turn has been silent for 5+ minutes), **subagents** (`agent` with live count and task-goal tooltip), and **background processes** (`terminal` with live count).
+- Changed: unfocused rows of the active agent now show the moving activity arc (`arc-border arc-row`) when a turn, subagent, or background process is running (dropped while `waiting` so the needs-you indicator stands out), and project header active counts include live active sessions from the active-agent poll.
+- Known limit: the live poll covers the active agent only (never dials idle agents); chats of other agents or other connected machines show no suffix icons. The backend reports `"waiting"` without distinguishing approval vs. clarify yet, so one `needs you` icon covers both. Hot-cache counts wait for an upstream `cache_warm_until` field on `session.active_list`.
+- Disclosure: Navigator now polls the active agent's gateway (`session.active_list` and `subagent.roster`) every 10 seconds while the Navigator panel is open. It still never dials idle agents' gateways, and the All agents persisted-session read still refreshes only on open, Refresh, or staleness.
+
 ## 0.10.2 (2026-12-14)
 - Fixed: on a Desktop that is connected to a remote Hermes, every session row showed a neutral grey dot. The row drew Desktop's status dot only for a route with `mode: 'local'`. It now draws it for every chat on the machine the window is connected to, local or remote, so a row shows Desktop's own colours: a turn in progress, a chat that waits for your answer, finished and unread, background work.
 - Fixed: the activity arc on the focused chat also shows on such a remote Desktop.

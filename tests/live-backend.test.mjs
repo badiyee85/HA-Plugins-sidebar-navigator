@@ -18,9 +18,11 @@ import {
   addToSelection,
   branchSession,
   createSessionInProject,
+  fetchLiveActivity,
   fetchProjectList,
   fetchAllRecent,
   fetchSessionMessages,
+  liveStatusForRow,
   orderByRecency,
   renameSession,
   requestForRoute,
@@ -330,4 +332,25 @@ test('All agents reads the real /api/profiles/sessions rows and puts the chat re
   assert.deepEqual(result.rows.map(r => r.route.profile), ['default', 'tabby', 'default'])
   // The host asks order=created: the handler's own order is not the recency order.
   assert.deepEqual(report.sessions.map(r => r.id), ['tabby-chat', 'default-new', 'default-old'])
+})
+
+test('live activity polls the real session.active_list and subagent.roster handlers cleanly', { skip }, async () => {
+  useBackend()
+  const [openId, idleStoredId] = await seed(2)
+  const resumed = await gw.call('session.resume', { session_id: openId })
+  try {
+    const snap = await fetchLiveActivity(route, host)
+    assert.equal(snap.activeAvailable, true, 'real gateway accepts session.active_list {}')
+    assert.equal(snap.rosterAvailable, true, 'real gateway accepts subagent.roster {}')
+    assert.ok(snap.counts.inMemory >= 1, 'live resumed session counted in gateway memory')
+    const openLive = liveStatusForRow(snap, route, openId)
+    assert.ok(openLive && openLive.inMemory, 'live entry indexed by stored session id')
+    assert.equal(openLive.waiting, false)
+    assert.equal(liveStatusForRow(snap, route, idleStoredId), null, 'closed stored session is not listed as live')
+  } finally {
+    await gw.call('session.close', { session_id: resumed.session_id })
+  }
+
+  const afterClose = await fetchLiveActivity(route, host)
+  assert.equal(liveStatusForRow(afterClose, route, openId), null, 'closing drops the session from live activity')
 })

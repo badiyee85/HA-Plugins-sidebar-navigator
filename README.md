@@ -2,9 +2,9 @@
 
 ![Hermes Sidebar Navigator](docs/images/banner.png)
 
-Session tools for **Hermes Desktop** that the official sidebar does not have: one flat list of the newest chats from **all agents**, colour-coded **tags**, **saved views**, bulk actions and a per-agent **Timeline**.
+Session tools for **Hermes Desktop** that the official sidebar does not have: one flat list of the newest chats from **all agents**, a **live activity summary line** with **title-suffix status icons**, colour-coded **tags**, **saved views**, bulk actions and a per-agent **Timeline**.
 
-> **Status (2026-12-13, v0.10.0):** the maintenance freeze is lifted for one scope: **All agents** (below) and the Timeline order fix. Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
+> **Status (2026-12-15, v0.11.0):** the maintenance freeze is lifted for two scopes: **All agents** + Timeline order (v0.10.0) and the **Live activity summary bar + title-suffix status icons** (v0.11.0). Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
 
 ---
 
@@ -13,11 +13,12 @@ Session tools for **Hermes Desktop** that the official sidebar does not have: on
 |---|---|---|
 | Show all sessions in a project | Yes, in both shells | Yes (also inner-scrolling, up to 2,000) |
 | Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | **Yes (v0.10):** the **All agents** tab (every agent, one list) and the **Timeline** (one profile). Both put the newest *activity* first. |
+| Live activity summary line & row status icons | Status dot per row and folded-group rollup; no global summary bar or title-suffix badges for needs-you, subagent counts, background jobs, or quiet turns. | **Yes (v0.11):** live summary bar (active agent) + compact title-suffix icons (`needs you`, `quiet`, `subagents` with count, `background` with count). |
 | Session tags and tag filter | No (requests and a stale pull request exist upstream) | Yes |
 | Saved views | No | Yes |
 | Bulk select with tag, move, archive, delete | No (open pull request #162102) | Yes (overlaps the catalogue plugin `finder`) |
 
-Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-13 (`49b097db1c`) by commit titles only: none of the 38 sidebar commits since 2026-12-09 mentions a flat or all-agents recents list. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
+Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-13 (`49b097db1c`) and 2026-12-15 (`7ef8f89827`) by commit titles only: no sidebar commit adds a flat all-agents recents list, a global live summary bar, or title-suffix status badges. Re-check this table before any new work. Every "official Desktop" claim must name the shell it holds in.
 
 ## How it works
 **Sidebar Navigator** is a lightweight edge plugin that runs entirely on `@hermes/plugin-sdk` without modifying core files.
@@ -38,7 +39,8 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-
 - **Saved Views (v0.9):** Type a filter (or pick tags), click **Save view**, and name it. The view appears as a chip under the search box; one click restores both the filter and the Projects/Timeline mode. Saving under an existing name updates that view. Up to 20 views per profile; delete with the **×** on a chip.
 
 **See**
-- **Live Status (v0.4, fixed in v0.10.2):** Each session row wears Desktop's own status dot: a turn in progress, a chat that waits for your answer, finished and unread, background work. It covers the chats on the machine the window is connected to, local or remote (before v0.10.2 a Desktop connected to a remote Hermes showed a neutral dot on every row). A chat on another connected machine shows a neutral dot.
+- **Live Activity Summary & Status Icons (v0.11):** A compact live summary line below the search bar shows the active agent's current state at a glance (`N needs you · N running · N quiet · N subagents · N bg · N live`), and each matching row shows title-suffix icons for **needs you** (waiting for an approval or answer), **quiet** (running turn silent 5+ min), **subagents** (with live count), and **background processes** (with live count). Powered by two lightweight RPCs (`session.active_list` and `subagent.roster`) polled every 10 seconds on the active agent only while Navigator is open — never dials idle agents.
+- **Live Status (v0.4, fixed in v0.10.2, expanded in v0.11):** Each session row wears Desktop's own status dot (covering chats on the machine the window is connected to, local or remote). For the active agent, unfocused running, delegated, and background rows also show the moving activity arc. A chat on another connected machine shows a neutral dot.
 - **Profile Identity Badges (v0.5):** A coloured profile glyph sits beside the status indicator so you can tell which profile a session belongs to.
 
 **Act (right-click menus)**
@@ -93,7 +95,7 @@ Press `Cmd/Ctrl + K` in Hermes Desktop and run **Reload desktop plugins**.
 ---
 
 ## Screenshots
-The images under `docs/images/` were taken before v0.10.0 and do not show the All agents tab.
+The images under `docs/images/` were taken before v0.10.0 and do not show the All agents tab, live activity summary bar, or row status icons.
 
 ## Architecture & Compatibility
 - **Runtime:** Native ESM loaded by Hermes Desktop via `@hermes/plugin-sdk`.

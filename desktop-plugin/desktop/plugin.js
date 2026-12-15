@@ -101,6 +101,15 @@ export {
   fetchAllRecent,
   keepRecentRow,
   ALL_RECENT_LIMIT,
+  LIVE_ACTIVITY_POLL_MS,
+  QUIET_TURN_MS,
+  summarizeLiveActivity,
+  fetchLiveActivity,
+  liveActivityQuery,
+  liveStatusForRow,
+  formatLiveActivityParts,
+  SessionStatusIcons,
+  LiveActivityBar,
   sessionListQuery,
   resetSessionListWire,
   ROUTE_CATALOG_TTL_MS,
@@ -772,6 +781,250 @@ async function fetchAllRecent(routes, transportHost = host) {
   return { rows, errors, capped, unroutable: lost.size }
 }
 
+// ── Live activity (active agent) ─────────────────────────────────────────────
+// One active-agent poll (`session.active_list` + `subagent.roster`, every 10 s
+// while Navigator is open) feeds BOTH the live summary bar and per-row title
+// suffix icons (needs you, quiet, subagents with count, background processes).
+// Never dials idle agents; degrades gracefully if an older backend lacks one RPC.
+const LIVE_ACTIVITY_POLL_MS = 10 * 1000
+// Matches Desktop's SESSION_WATCHDOG_TIMEOUT_MS (5 minutes of silence on a working turn).
+const QUIET_TURN_MS = 5 * 60 * 1000
+const LIVE_ACTIVITY_PREFIX = [ID, 'live-activity']
+
+function toEpochMs(raw) {
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value <= 0) return 0
+  return value > 1e12 ? value : value * 1000
+}
+
+function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(), route = null) {
+  const byStoredId = Object.create(null)
+  const ensure = (id) => {
+    if (!byStoredId[id]) {
+      byStoredId[id] = {
+        status: null,
+        waiting: false,
+        working: false,
+        quiet: false,
+        quietMinutes: 0,
+        subagents: 0,
+        background: 0,
+        tasks: [],
+        inMemory: false,
+        title: ''
+      }
+    }
+    return byStoredId[id]
+  }
+
+  for (const item of Array.isArray(activeSessions) ? activeSessions : []) {
+    if (!item || typeof item !== 'object') continue
+    const storedId = text(item.session_key) || text(item.id)
+    if (!storedId) continue
+    const status = text(item.status).toLowerCase() || 'idle'
+    const waiting = status === 'waiting'
+    const working = status === 'working' || status === 'starting' || status === 'streaming'
+    const lastActiveMs = toEpochMs(item.last_active ?? item.started_at)
+    const quiet = status === 'working' && lastActiveMs > 0 && nowMs - lastActiveMs >= QUIET_TURN_MS
+    const quietMinutes = quiet ? Math.max(1, Math.floor((nowMs - lastActiveMs) / 60000)) : 0
+
+    const entry = ensure(storedId)
+    entry.inMemory = true
+    if (text(item.title)) entry.title = text(item.title)
+    if (waiting) {
+      entry.waiting = true
+      entry.status = 'waiting'
+      entry.quiet = false
+      entry.quietMinutes = 0
+    } else {
+      if (working) entry.working = true
+      if (!entry.waiting) {
+        if (!entry.status || entry.status === 'idle') entry.status = status
+        if (quiet && !entry.quiet) {
+          entry.quiet = true
+          entry.quietMinutes = quietMinutes
+        } else if (quiet && quietMinutes > entry.quietMinutes) {
+          entry.quietMinutes = quietMinutes
+        }
+      }
+    }
+  }
+
+  for (const item of Array.isArray(rosterSessions) ? rosterSessions : []) {
+    if (!item || typeof item !== 'object') continue
+    const storedId = text(item.session_id)
+    if (!storedId) continue
+    const subagents = Math.max(0, Math.floor(Number(item.subagents) || 0))
+    const background = Math.max(0, Math.floor(Number(item.background) || 0))
+    const tasks = Array.isArray(item.tasks) ? item.tasks.filter(t => t && typeof t === 'object') : []
+    if (!subagents && !background && tasks.length === 0) continue
+
+    const entry = ensure(storedId)
+    entry.subagents += subagents
+    entry.background += background
+    if (tasks.length) entry.tasks = [...entry.tasks, ...tasks]
+  }
+
+  const counts = { waiting: 0, working: 0, quiet: 0, inMemory: 0, subagents: 0, background: 0 }
+  const details = { waitingTitles: [], workingTitles: [], quietTitles: [], subagentGoals: [] }
+
+  for (const [id, entry] of Object.entries(byStoredId)) {
+    const label = entry.title || id
+    if (entry.inMemory) counts.inMemory += 1
+    if (entry.waiting) {
+      counts.waiting += 1
+      details.waitingTitles.push(label)
+    } else if (entry.working) {
+      counts.working += 1
+      details.workingTitles.push(label)
+      if (entry.quiet) {
+        counts.quiet += 1
+        details.quietTitles.push(`${label} (${entry.quietMinutes}m)`)
+      }
+    }
+    if (entry.subagents > 0) {
+      counts.subagents += entry.subagents
+      for (const task of entry.tasks) {
+        const goal = text(task.goal)
+        if (goal) details.subagentGoals.push(goal)
+      }
+    }
+    if (entry.background > 0) counts.background += entry.background
+  }
+
+  return {
+    route: normalizeRoute(route),
+    counts,
+    details,
+    byStoredId,
+    fetchedAt: nowMs
+  }
+}
+
+async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()) {
+  const normalized = normalizeRoute(route)
+  if (!normalized) throw new Error('Profile route unavailable')
+
+  const [activeRes, rosterRes] = await Promise.allSettled([
+    requestForRoute(normalized, 'session.active_list', {}, transportHost),
+    requestForRoute(normalized, 'subagent.roster', {}, transportHost)
+  ])
+
+  if (activeRes.status === 'rejected' && rosterRes.status === 'rejected') {
+    throw activeRes.reason
+  }
+
+  const activeAvailable = activeRes.status === 'fulfilled'
+  const rosterAvailable = rosterRes.status === 'fulfilled'
+  const activeSessions = activeAvailable && Array.isArray(activeRes.value?.sessions) ? activeRes.value.sessions : []
+  const rosterSessions = rosterAvailable && Array.isArray(rosterRes.value?.sessions) ? rosterRes.value.sessions : []
+
+  return {
+    ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized),
+    activeAvailable,
+    rosterAvailable
+  }
+}
+
+function liveActivityQuery(route, transportHost = host) {
+  const normalized = normalizeRoute(route)
+  return {
+    queryKey: queryKey('live-activity', normalized),
+    queryFn: () => fetchLiveActivity(normalized, transportHost),
+    enabled: Boolean(normalized),
+    refetchInterval: LIVE_ACTIVITY_POLL_MS,
+    staleTime: 5000,
+    retry: false
+  }
+}
+
+function liveStatusForRow(liveActivity, route, sessionId) {
+  const id = text(sessionId)
+  if (!id || !liveActivity?.byStoredId || !liveActivity.route || !route) return null
+  if (routeKey(route) !== routeKey(liveActivity.route)) return null
+  return liveActivity.byStoredId[id] || null
+}
+
+function formatListTooltip(prefix, items) {
+  if (!items || items.length === 0) return prefix
+  const shown = items.slice(0, 4).join(', ')
+  const extra = items.length > 4 ? ` (+${items.length - 4})` : ''
+  return `${prefix}: ${shown}${extra}`
+}
+
+function formatLiveActivityParts(liveActivity) {
+  const c = liveActivity?.counts
+  if (!c) return []
+  const d = liveActivity.details || {}
+  const parts = []
+  const hasActive = c.waiting > 0 || c.working > 0 || c.subagents > 0 || c.background > 0
+
+  if (c.waiting > 0) {
+    parts.push({
+      id: 'waiting',
+      icon: 'bell-dot',
+      text: `${c.waiting} needs you`,
+      title: formatListTooltip('Waiting for your decision or answer', d.waitingTitles),
+      tone: 'warning'
+    })
+  }
+  if (c.working > 0) {
+    parts.push({
+      id: 'working',
+      icon: 'dot-accent',
+      text: `${c.working} running`,
+      title: formatListTooltip('Turns in progress', d.workingTitles),
+      tone: 'accent'
+    })
+  }
+  if (c.quiet > 0) {
+    parts.push({
+      id: 'quiet',
+      icon: 'clock',
+      text: `${c.quiet} quiet`,
+      title: formatListTooltip('Running turn silent for 5+ min', d.quietTitles),
+      tone: 'muted'
+    })
+  }
+  if (c.subagents > 0) {
+    parts.push({
+      id: 'subagents',
+      icon: 'agent',
+      text: `${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`,
+      title: formatListTooltip(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'} running`, d.subagentGoals),
+      tone: 'accent'
+    })
+  }
+  if (c.background > 0) {
+    parts.push({
+      id: 'background',
+      icon: 'terminal',
+      text: `${c.background} bg`,
+      title: `${c.background} background process${c.background === 1 ? '' : 'es'} running`,
+      tone: 'secondary'
+    })
+  }
+  if (!hasActive) {
+    parts.push({
+      id: 'idle',
+      icon: null,
+      text: 'Idle',
+      title: 'No active turns or background work on this agent',
+      tone: 'quaternary'
+    })
+  }
+  if (c.inMemory > 0) {
+    parts.push({
+      id: 'in-memory',
+      icon: null,
+      text: `${c.inMemory} live`,
+      title: `${c.inMemory} concurrent session${c.inMemory === 1 ? '' : 's'} in gateway memory`,
+      tone: 'quaternary'
+    })
+  }
+  return parts
+}
+
 // The all-agents list is the front door when this Desktop can read it; older builds open on Projects.
 const viewAtom = atom(typeof host?.listPersistedSessions === 'function' ? 'all' : 'projects')
 const queryAtom = atom('')
@@ -817,6 +1070,7 @@ function invalidateRoute(route) {
   queryClient.invalidateQueries({ queryKey: queryKey('projects-tree', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('projects-list', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('project-sessions', route) })
+  queryClient.invalidateQueries({ queryKey: queryKey('live-activity', route) })
 }
 
 function setView(view) {
@@ -2567,6 +2821,150 @@ function ProfileGlyph({ name, colorOverride, className }) {
   })
 }
 
+// ── Live Status Suffix Icons & Summary Bar (v0.11.0) ────────────────────────
+
+const STATUS_BADGE_TONES = {
+  warning: {
+    color: 'var(--ui-status-warning, var(--ui-yellow))',
+    backgroundColor: 'color-mix(in srgb, var(--ui-status-warning, var(--ui-yellow)) 14%, transparent)'
+  },
+  accent: {
+    color: 'var(--ui-accent)',
+    backgroundColor: 'color-mix(in srgb, var(--ui-accent) 14%, transparent)'
+  },
+  secondary: {
+    color: 'var(--ui-text-secondary)',
+    backgroundColor: 'color-mix(in srgb, var(--ui-text-secondary) 12%, transparent)'
+  },
+  muted: {
+    color: 'var(--ui-text-tertiary)',
+    backgroundColor: 'color-mix(in srgb, var(--ui-text-secondary) 12%, transparent)'
+  }
+}
+
+const LIVE_PART_COLORS = {
+  warning: 'var(--ui-status-warning, var(--ui-yellow))',
+  accent: 'var(--ui-accent)',
+  secondary: 'var(--ui-text-secondary)',
+  muted: 'var(--ui-text-tertiary)',
+  quaternary: 'var(--ui-text-quaternary)'
+}
+
+function SessionStatusIcons({ liveStatus }) {
+  if (!liveStatus) return null
+  const badges = []
+
+  if (liveStatus.waiting) {
+    badges.push(jsx('span', {
+      'data-status-icon': 'needs-you',
+      role: 'img',
+      'aria-label': 'Needs you',
+      title: 'Needs you — waiting for your decision or answer',
+      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
+      style: STATUS_BADGE_TONES.warning,
+      children: jsx(Codicon, { name: 'bell-dot', size: '0.6875rem' })
+    }, 'needs-you'))
+  } else if (liveStatus.quiet) {
+    const mins = liveStatus.quietMinutes || 5
+    badges.push(jsx('span', {
+      'data-status-icon': 'quiet',
+      role: 'img',
+      'aria-label': `Quiet (${mins}m)`,
+      title: `Quiet — turn in progress, silent for ${mins} min`,
+      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
+      style: STATUS_BADGE_TONES.muted,
+      children: jsx(Codicon, { name: 'clock', size: '0.6875rem' })
+    }, 'quiet'))
+  }
+
+  if (liveStatus.subagents > 0) {
+    const goals = (liveStatus.tasks || []).map(t => text(t?.goal)).filter(Boolean)
+    const countLabel = `${liveStatus.subagents} subagent${liveStatus.subagents === 1 ? '' : 's'} running`
+    badges.push(jsxs('span', {
+      'data-status-icon': 'subagents',
+      role: 'img',
+      'aria-label': countLabel,
+      title: formatListTooltip(countLabel, goals),
+      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none tabular-nums',
+      style: STATUS_BADGE_TONES.accent,
+      children: [
+        jsx(Codicon, { name: 'agent', size: '0.6875rem' }),
+        jsx('span', { children: String(liveStatus.subagents) })
+      ]
+    }, 'subagents'))
+  }
+
+  if (liveStatus.background > 0) {
+    const countLabel = `${liveStatus.background} background process${liveStatus.background === 1 ? '' : 'es'} running`
+    badges.push(jsxs('span', {
+      'data-status-icon': 'background',
+      role: 'img',
+      'aria-label': countLabel,
+      title: countLabel,
+      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none tabular-nums',
+      style: STATUS_BADGE_TONES.secondary,
+      children: [
+        jsx(Codicon, { name: 'terminal', size: '0.6875rem' }),
+        jsx('span', { children: String(liveStatus.background) })
+      ]
+    }, 'background'))
+  }
+
+  if (badges.length === 0) return null
+  return jsx('span', {
+    className: 'inline-flex shrink-0 items-center gap-1',
+    children: badges
+  })
+}
+
+function LiveActivityBar({ liveActivity, showScope = false }) {
+  const parts = formatLiveActivityParts(liveActivity)
+  if (parts.length === 0) return null
+  const scopeLabel = showScope && liveActivity?.route ? (text(liveActivity.route.profile) || routeLabel(liveActivity.route)) : ''
+
+  return jsxs('div', {
+    'data-live-activity-bar': 'true',
+    role: 'status',
+    title: liveActivity?.route
+      ? `Live activity for active agent ${routeLabel(liveActivity.route)} (updates every 10s)`
+      : 'Live activity for active agent (updates every 10s)',
+    className: 'flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-(--ui-stroke-secondary) px-2.5 py-1 text-[0.6875rem] leading-tight tabular-nums',
+    children: [
+      scopeLabel ? jsx('span', {
+        className: 'shrink-0 font-medium',
+        style: { color: 'var(--ui-text-secondary)' },
+        children: `${scopeLabel}:`
+      }) : null,
+      ...parts.map((part, index) => jsxs('span', {
+        'data-live-part': part.id,
+        title: part.title,
+        className: 'inline-flex shrink-0 items-center gap-1',
+        style: {
+          color: LIVE_PART_COLORS[part.tone] || 'var(--ui-text-tertiary)',
+          fontWeight: part.tone === 'warning' || part.tone === 'accent' ? 500 : undefined
+        },
+        children: [
+          index > 0 ? jsx('span', {
+            'aria-hidden': 'true',
+            style: { color: 'var(--ui-text-quaternary)' },
+            children: '·'
+          }) : null,
+          part.icon === 'dot-accent'
+            ? jsx('span', {
+                'aria-hidden': 'true',
+                className: 'inline-block h-1.5 w-1.5 shrink-0 rounded-full',
+                style: { backgroundColor: 'var(--ui-accent)' }
+              })
+            : part.icon
+              ? jsx(Codicon, { name: part.icon, size: '0.6875rem' })
+              : null,
+          jsx('span', { children: part.text })
+        ]
+      }, part.id))
+    ]
+  })
+}
+
 // ── Session Row with Context Menu ───────────────────────────────────────────
 
 function SessionStatusIndicator({ session, route, colorOverride }) {
@@ -2588,7 +2986,7 @@ function SessionStatusIndicator({ session, route, colorOverride }) {
   })
 }
 
-function SessionRow({ session, focused, project, allProjects, route }) {
+function SessionRow({ session, focused, project, allProjects, route, liveStatus = null }) {
   const owner = focusedOwner()
   const isCurrent = focused && focusedOnRoute(owner, route, focusAtom.get(), session.id)
   const tokenStr = formatTokens((session.input_tokens || 0) + (session.output_tokens || 0))
@@ -2639,8 +3037,15 @@ function SessionRow({ session, focused, project, allProjects, route }) {
   // Hooks must run on every render: read the focused busy flag unconditionally.
   const focusedBusy = useValue(host?.state?.busy || idleBusyAtom)
   // Desktop keys busyBySession by RUNTIME id and a row holds the STORED id, so on a
-  // current Desktop only the focused chat can show the arc; the dot carries the rest.
-  const isBusy = Boolean(onWindowMachine && session.id && (busyMap[session.id] || (isCurrent && focusedBusy)))
+  // current Desktop only the focused chat gets host.state.busy; the active-agent live
+  // poll fills in unfocused running / subagent / background rows (dropping the arc when
+  // waiting on user input so the amber needs-you cue stands out cleanly).
+  const hasLiveArc = Boolean(
+    liveStatus && !liveStatus.waiting && (liveStatus.working || liveStatus.subagents > 0 || liveStatus.background > 0)
+  )
+  const isBusy = Boolean(
+    hasLiveArc || (onWindowMachine && session.id && (busyMap[session.id] || (isCurrent && focusedBusy)))
+  )
 
   const selection = useValue(selectionAtom)
   const selectMode = Boolean(selection?.active)
@@ -2673,6 +3078,7 @@ function SessionRow({ session, focused, project, allProjects, route }) {
         className: 'min-w-0 flex-1 truncate text-left',
         children: session.title || session.preview || session.id
       }),
+      jsx(SessionStatusIcons, { liveStatus }),
       sessionTags.length > 0 ? jsx(SessionTagBadges, {
         tags: sessionTags,
         maxVisible: 2,
@@ -2971,7 +3377,7 @@ function ShowMoreButton({ total, shown, onMore }) {
   })
 }
 
-function SessionBrowser({ route }) {
+function SessionBrowser({ route, liveActivity = null }) {
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
   useValue(tagsRevisionAtom)
   const q = useValue(queryAtom).trim()
@@ -3029,7 +3435,13 @@ function SessionBrowser({ route }) {
         className: 'min-h-0 flex-1 overflow-y-auto px-1.5 pb-3',
         children: [
           ...filtered.slice(0, shown).map((s) =>
-            jsx(SessionRow, { session: s, focused: s.id === currentId, allProjects, route }, rowKey(route, s.id))
+            jsx(SessionRow, {
+              session: s,
+              focused: s.id === currentId,
+              allProjects,
+              route,
+              liveStatus: liveStatusForRow(liveActivity, route, s.id)
+            }, rowKey(route, s.id))
           ),
           jsx(ShowMoreButton, { total: filtered.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
         ]
@@ -3044,6 +3456,7 @@ const ALL_RECENT_KEY = [ID, 'all-recent']
 
 function refreshAllRecent() {
   queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
+  queryClient.invalidateQueries({ queryKey: LIVE_ACTIVITY_PREFIX })
 }
 
 function describeAllRecentNotes({ errors = [], capped = [], unroutable = 0 } = {}) {
@@ -3056,7 +3469,7 @@ function describeAllRecentNotes({ errors = [], capped = [], unroutable = 0 } = {
   return notes
 }
 
-function AllRecentBrowser({ routes }) {
+function AllRecentBrowser({ routes, liveActivity = null }) {
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
   useValue(tagsRevisionAtom)
   const q = useValue(queryAtom).trim()
@@ -3101,7 +3514,13 @@ function AllRecentBrowser({ routes }) {
         className: 'min-h-0 flex-1 overflow-y-auto px-1.5 pb-3',
         children: [
           ...rows.slice(0, shown).map(({ session, route }) =>
-            jsx(SessionRow, { session, focused: session.id === currentId, allProjects: [], route }, rowKey(route, session.id))
+            jsx(SessionRow, {
+              session,
+              focused: session.id === currentId,
+              allProjects: [],
+              route,
+              liveStatus: liveStatusForRow(liveActivity, route, session.id)
+            }, rowKey(route, session.id))
           ),
           jsx(ShowMoreButton, { total: rows.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
         ]
@@ -3125,7 +3544,7 @@ function extractSessionsFromProjectTree(project) {
   return rows
 }
 
-function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
+function ProjectCard({ project, allProjects, currentId, filterQuery, route, liveActivity = null }) {
   const [expanded, setExpanded] = useState(true)
   const [loadAll, setLoadAll] = useState(false)
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
@@ -3159,11 +3578,14 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
 
   const hasTruncated = !loadAll && totalCount > preview.length
 
-  const isLocal = isLocalRoute(route)
+  const onWindowMachine = isWindowMachineRoute(route)
   const busyMap = useValue(host?.state?.busyBySession) || {}
-  const activeCount = isLocal
-    ? (sessions || []).filter(s => s?.id && busyMap[s.id]).length
-    : 0
+  const activeCount = (sessions || []).filter(s => {
+    if (!s?.id) return false
+    const live = liveStatusForRow(liveActivity, route, s.id)
+    if (live && (live.working || live.waiting || live.subagents > 0 || live.background > 0)) return true
+    return Boolean(onWindowMachine && busyMap[s.id])
+  }).length
 
   const projectLabel = project.isNoProject ? 'Home' : (project.label || project.name || project.id)
   const projectCwd = resolveProjectCwd(project)
@@ -3307,7 +3729,14 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
                 ? jsx('div', { className: `${hintStyle} px-2 py-1`, children: 'No matching sessions' })
                 : [
                     ...sessions.slice(0, shown).map((s) =>
-                      jsx(SessionRow, { session: s, focused: s.id === currentId, project, allProjects, route }, `${project.id}/${rowKey(route, s.id)}`)
+                      jsx(SessionRow, {
+                        session: s,
+                        focused: s.id === currentId,
+                        project,
+                        allProjects,
+                        route,
+                        liveStatus: liveStatusForRow(liveActivity, route, s.id)
+                      }, `${project.id}/${rowKey(route, s.id)}`)
                     ),
                     jsx(ShowMoreButton, { total: sessions.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
                   ]
@@ -3324,7 +3753,7 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route }) {
   })
 }
 
-function ProjectBrowser({ route }) {
+function ProjectBrowser({ route, liveActivity = null }) {
   useValue(tagsRevisionAtom)
   const q = useValue(queryAtom).trim()
   const currentId = useValue(focusAtom)
@@ -3368,7 +3797,7 @@ function ProjectBrowser({ route }) {
       jsx('div', {
         className: 'min-h-0 flex-1 overflow-y-auto px-2 py-1.5',
         children: projects.map((p) =>
-          jsx(ProjectCard, { project: p, allProjects: projects, currentId, filterQuery: q, route }, `${routeKey(route)}/${p.id}`)
+          jsx(ProjectCard, { project: p, allProjects: projects, currentId, filterQuery: q, route, liveActivity }, `${routeKey(route)}/${p.id}`)
         )
       })
     ]
@@ -3507,6 +3936,12 @@ function NavigatorShell({ onClose } = {}) {
   const catalog = useRouteCatalog(connectionId, profile)
   const activeRoute = activeRouteFrom(catalog.routes, connectionId, profile)
   const selectedRoute = browse.selected || (!browse.manual ? activeRoute : null)
+  const liveRoute = activeRoute || (catalog.status === 'legacy' ? legacyActiveRoute(profile) : null)
+  const liveQuery = useQuery(liveActivityQuery(liveRoute))
+  const liveActivity = liveQuery.data || null
+  const showLiveScope = Boolean(
+    liveActivity?.route && (view === 'all' || (selectedRoute && routeKey(selectedRoute) !== routeKey(liveActivity.route)))
+  )
   const whereState = useValue(whereStateAtom)
   const whereOpen = Boolean(whereState?.open)
   const selection = useValue(selectionAtom)
@@ -3620,6 +4055,7 @@ function NavigatorShell({ onClose } = {}) {
         ]
       }),
       selectMode && selectedRoute && !isAll ? jsx(BulkBar, { route: selectedRoute }, routeKey(selectedRoute)) : null,
+      jsx(LiveActivityBar, { liveActivity, showScope: showLiveScope }),
       jsx(WhereDialog, {
         open: whereOpen,
         onOpenChange: (val) => {
@@ -3636,11 +4072,11 @@ function NavigatorShell({ onClose } = {}) {
             children: jsx('div', {
               className: 'min-h-0 flex flex-1 flex-col overflow-hidden',
               children: isAll
-                ? jsx(AllRecentBrowser, { routes: catalog.routes }, 'all-recent')
+                ? jsx(AllRecentBrowser, { routes: catalog.routes, liveActivity }, 'all-recent')
                 : selectedRoute
                   ? (view === 'projects'
-                      ? jsx(ProjectBrowser, { route: selectedRoute }, routeKey(selectedRoute))
-                      : jsx(SessionBrowser, { route: selectedRoute }, routeKey(selectedRoute)))
+                      ? jsx(ProjectBrowser, { route: selectedRoute, liveActivity }, routeKey(selectedRoute))
+                      : jsx(SessionBrowser, { route: selectedRoute, liveActivity }, routeKey(selectedRoute)))
                   : jsx('div', { className: `${hintStyle} p-3`, children: catalog.error || 'Choose a profile to browse.' })
             })
           }),
