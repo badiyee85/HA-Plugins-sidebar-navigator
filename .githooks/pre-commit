@@ -1,0 +1,3 @@
+#!/bin/sh
+# Repo hook. The shared guard in ~/.hermes/git-hooks/plugin-guard/pre-commit runs this file.
+exec node "$(git rev-parse --show-toplevel)/.githooks/check-docs.mjs" --staged
