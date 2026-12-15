@@ -11,11 +11,15 @@
 // When none is found they SKIP with a reason instead of passing silently.
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import test, { after, before } from 'node:test'
-import {
+import plugin, {
   bulkMutate,
   addToSelection,
+  recordCacheWarmth,
+  resetCacheWarmth,
   branchSession,
   createSessionInProject,
   fetchLiveActivity,
@@ -334,7 +338,7 @@ test('All agents reads the real /api/profiles/sessions rows and puts the chat re
   assert.deepEqual(report.sessions.map(r => r.id), ['tabby-chat', 'default-new', 'default-old'])
 })
 
-test('live activity polls the real session.active_list, subagent.roster and session.usage handlers cleanly', { skip }, async () => {
+test('live activity polls the real session.active_list and subagent.roster handlers cleanly', { skip }, async () => {
   useBackend()
   const [openId, idleStoredId] = await seed(2)
   const resumed = await gw.call('session.resume', { session_id: openId })
@@ -342,12 +346,11 @@ test('live activity polls the real session.active_list, subagent.roster and sess
     const snap = await fetchLiveActivity(route, host)
     assert.equal(snap.activeAvailable, true, 'real gateway accepts session.active_list {}')
     assert.equal(snap.rosterAvailable, true, 'real gateway accepts subagent.roster {}')
-    assert.ok(snap.usageChecked >= 1, 'real gateway accepts session.usage { session_id: runtimeId } for live sessions')
     assert.ok(snap.counts.inMemory >= 1, 'live resumed session counted in gateway memory')
     const openLive = liveStatusForRow(snap, route, openId)
     assert.ok(openLive && openLive.inMemory, 'live entry indexed by stored session id')
     assert.equal(openLive.waiting, false)
-    assert.equal(openLive.hotCache, false, 'freshly resumed test session without model call has cold cache')
+    assert.equal(openLive.hotCache, false, 'no warmth event was heard for a freshly resumed session: no hot cache is claimed')
     assert.equal(liveStatusForRow(snap, route, idleStoredId), null, 'closed stored session is not listed as live')
   } finally {
     await gw.call('session.close', { session_id: resumed.session_id })
@@ -355,4 +358,94 @@ test('live activity polls the real session.active_list, subagent.roster and sess
 
   const afterClose = await fetchLiveActivity(route, host)
   assert.equal(liveStatusForRow(afterClose, route, openId), null, 'closing drops the session from live activity')
+})
+
+// Since v0.12.1 the plugin reads the warm-until deadline from events. This runs the gateway's OWN producers
+// (the standalone usage ticker, the canonical usage frame, the cold keep-alive frame) and feeds what they
+// emit to the plugin's reader, so a renamed field on the gateway side fails here instead of silently
+// turning the hot-cache flags off.
+test('the plugin reads the warmth that the real gateway producers send', { skip }, async () => {
+  const report = JSON.parse(runLivePython('usage_event_contract.py'))
+  assert.deepEqual(report.contract_problems, [], 'every frame is admitted by the real SessionUsagePayload contract')
+  const nowMs = (report.warm_until - 1000) * 1000 // 1000 s before the deadline
+  for (const [name, expectHot] of [['standalone_tick', true], ['canonical_frame', true], ['keepalive_cold', false]]) {
+    resetCacheWarmth()
+    resetRouteMocks()
+    setRouteMockHandler(async method => (method === 'session.active_list'
+      ? { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'idle', last_active: 1000 }] }
+      : { sessions: [] }))
+    recordCacheWarmth({ type: 'session.usage', session_id: 'rt-1', payload: report.frames[name] })
+    const entry = (await fetchLiveActivity(route, host, nowMs)).byStoredId['s-1']
+    assert.equal(entry.hotCache, expectHot, `${name}: ${JSON.stringify(report.frames[name]).slice(0, 80)}`)
+    if (expectHot) assert.equal(entry.hotCacheMinutes, 17, `${name}: the deadline survives the trip as 1000 s = 17 minutes`)
+  }
+  resetCacheWarmth()
+})
+
+// The last link: the Desktop must hand the usage frames to a plugin that subscribes with `ctx.onEvent`.
+// This loads the Desktop's OWN event bus (`apps/desktop/src/contrib/events.ts`, the module that
+// `contrib/plugin.ts` wraps for every plugin and that `app/contrib/wiring.tsx` feeds with each gateway
+// event) and registers the plugin against it, so a change to that bus's subscribe or emit signature fails here.
+const DESKTOP_EVENT_BUS = path.join(process.env.HERMES_AGENT_DIR || path.join(homedir(), '.hermes', 'hermes-agent'), 'apps', 'desktop', 'src', 'contrib', 'events.ts')
+
+test("the Desktop's own event bus delivers usage frames to the reader that register() installs", async t => {
+  if (!existsSync(DESKTOP_EVENT_BUS)) return t.skip('no Hermes Desktop source checkout found')
+  let bus
+  try {
+    bus = await import(pathToFileURL(DESKTOP_EVENT_BUS).href)
+  } catch (error) {
+    return t.skip(`this Node cannot load the Desktop's TypeScript event bus: ${error.message}`)
+  }
+  resetCacheWarmth()
+  resetRouteMocks()
+  const disposers = []
+  plugin.register({
+    storage: { get: () => undefined, set: () => {}, remove: () => {} },
+    os: {},
+    register: () => {},
+    onEvent: (type, listener) => { const dispose = bus.onGatewayEvent(type, listener); disposers.push(dispose); return dispose }
+  })
+  try {
+    setRouteMockHandler(async method => (method === 'session.active_list'
+      ? { sessions: [{ id: 'rt-bus', session_key: 'stored-bus', status: 'idle', last_active: 1000 }] }
+      : { sessions: [] }))
+    const hot = async () => (await fetchLiveActivity(route, host, 1_005_000)).byStoredId['stored-bus'].hotCache
+
+    assert.equal(await hot(), false)
+    bus.emitGatewayEvent({ type: 'session.usage', session_id: 'rt-bus', payload: { usage: { cache_warm_until: 1300 } } })
+    assert.equal(await hot(), true, 'a usage tick that went through the real bus reaches the reader')
+    bus.emitGatewayEvent({ type: 'message.delta', session_id: 'rt-bus', payload: { usage: { cache_warm_until: 0 } } })
+    assert.equal(await hot(), true, 'only the two subscribed event types are heard')
+    bus.emitGatewayEvent({ type: 'message.complete', session_id: 'rt-bus', payload: { usage: { cache_warm_until: 0 } } })
+    assert.equal(await hot(), false, 'a turn-end frame that says cold now clears it')
+  } finally {
+    disposers.forEach(dispose => dispose())
+    resetCacheWarmth()
+  }
+  bus.emitGatewayEvent({ type: 'session.usage', session_id: 'rt-bus', payload: { usage: { cache_warm_until: 1300 } } })
+  assert.equal((await fetchLiveActivity(route, host, 1_005_000)).byStoredId['stored-bus'].hotCache, false, 'disposed on unload: nothing is heard afterwards')
+})
+
+// Teknium's review of v0.12.0: `session.usage` also refreshes the Nous account (one portal request per
+// call), so polling it for up to 20 sessions every 10 s cost a signed-in user up to 120 requests a minute.
+// The harness counts those refreshes, so this proves the cost at the source, not just the calls we send.
+test('the live activity poll makes no Nous account request, however many sessions are live', { skip }, async () => {
+  useBackend()
+  const ids = await seed(4)
+  const runtimes = []
+  for (const id of ids) runtimes.push((await gw.call('session.resume', { session_id: id })).session_id)
+  try {
+    const before = await gw.portalCalls()
+    assert.equal(typeof before, 'number', 'the harness reports its portal counter')
+    let snap
+    for (let i = 0; i < 5; i += 1) snap = await fetchLiveActivity(route, host)
+    assert.ok(snap.counts.inMemory >= ids.length, 'the poll saw every live session, so the zero below is not an empty poll')
+    assert.equal(await gw.portalCalls(), before, '5 polls over 4 live sessions caused no portal request')
+
+    // Control: the call the v0.12.0 poll used costs one portal request each time, so this counter can fail.
+    await gw.call('session.usage', { session_id: runtimes[0] })
+    assert.equal(await gw.portalCalls(), before + 1, 'control: one session.usage call is one portal request')
+  } finally {
+    for (const runtime of runtimes) await gw.call('session.close', { session_id: runtime })
+  }
 })
