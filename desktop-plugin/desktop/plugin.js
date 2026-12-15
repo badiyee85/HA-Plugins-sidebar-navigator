@@ -102,6 +102,7 @@ export {
   keepRecentRow,
   ALL_RECENT_LIMIT,
   LIVE_ACTIVITY_POLL_MS,
+  LIVE_USAGE_CAP,
   QUIET_TURN_MS,
   summarizeLiveActivity,
   fetchLiveActivity,
@@ -787,6 +788,8 @@ async function fetchAllRecent(routes, transportHost = host) {
 // suffix icons (needs you, quiet, subagents with count, background processes).
 // Never dials idle agents; degrades gracefully if an older backend lacks one RPC.
 const LIVE_ACTIVITY_POLL_MS = 10 * 1000
+// Cap per-poll `session.usage` reads for hot prompt-cache counts to the newest-active live chats.
+const LIVE_USAGE_CAP = 20
 // Matches Desktop's SESSION_WATCHDOG_TIMEOUT_MS (5 minutes of silence on a working turn).
 const QUIET_TURN_MS = 5 * 60 * 1000
 const LIVE_ACTIVITY_PREFIX = [ID, 'live-activity']
@@ -797,7 +800,7 @@ function toEpochMs(raw) {
   return value > 1e12 ? value : value * 1000
 }
 
-function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(), route = null) {
+function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(), route = null, extras = {}) {
   const byStoredId = Object.create(null)
   const ensure = (id) => {
     if (!byStoredId[id]) {
@@ -810,6 +813,9 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
         subagents: 0,
         background: 0,
         tasks: [],
+        cacheWarmUntilMs: 0,
+        hotCache: false,
+        hotCacheMinutes: 0,
         inMemory: false,
         title: ''
       }
@@ -865,8 +871,41 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
     if (tasks.length) entry.tasks = [...entry.tasks, ...tasks]
   }
 
-  const counts = { waiting: 0, working: 0, quiet: 0, inMemory: 0, subagents: 0, background: 0 }
-  const details = { waitingTitles: [], workingTitles: [], quietTitles: [], subagentGoals: [] }
+  const usageByStoredId = extras?.usageByStoredId
+  if (usageByStoredId && typeof usageByStoredId === 'object') {
+    for (const [rawId, usage] of Object.entries(usageByStoredId)) {
+      const storedId = text(rawId)
+      if (!storedId || !usage || typeof usage !== 'object') continue
+      const warmUntilMs = toEpochMs(usage.cache_warm_until ?? usage.prompt_cache_warm_until)
+      if (warmUntilMs > nowMs) {
+        const entry = ensure(storedId)
+        if (warmUntilMs > entry.cacheWarmUntilMs) {
+          entry.cacheWarmUntilMs = warmUntilMs
+          entry.hotCache = true
+          entry.hotCacheMinutes = Math.max(1, Math.ceil((warmUntilMs - nowMs) / 60000))
+        }
+      }
+    }
+  }
+
+  const rawAgents = extras?.statusSnapshot && typeof extras.statusSnapshot === 'object'
+    ? extras.statusSnapshot.active_agents
+    : null
+  const activeAgents = rawAgents !== null && rawAgents !== undefined && Number.isFinite(Number(rawAgents))
+    ? Math.max(0, Math.floor(Number(rawAgents)))
+    : null
+
+  const counts = {
+    activeAgents,
+    waiting: 0,
+    working: 0,
+    quiet: 0,
+    inMemory: 0,
+    subagents: 0,
+    background: 0,
+    hotCaches: 0
+  }
+  const details = { waitingTitles: [], workingTitles: [], quietTitles: [], subagentGoals: [], hotCacheTitles: [] }
 
   for (const [id, entry] of Object.entries(byStoredId)) {
     const label = entry.title || id
@@ -890,6 +929,10 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
       }
     }
     if (entry.background > 0) counts.background += entry.background
+    if (entry.hotCache) {
+      counts.hotCaches += 1
+      details.hotCacheTitles.push(`${label} (~${entry.hotCacheMinutes}m)`)
+    }
   }
 
   return {
@@ -905,9 +948,14 @@ async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()
   const normalized = normalizeRoute(route)
   if (!normalized) throw new Error('Profile route unavailable')
 
-  const [activeRes, rosterRes] = await Promise.allSettled([
+  const statusPromise = typeof transportHost?.status === 'function' && isWindowMachineRoute(normalized)
+    ? Promise.resolve().then(() => transportHost.status())
+    : Promise.reject(new Error('status_unavailable'))
+
+  const [activeRes, rosterRes, statusRes] = await Promise.allSettled([
     requestForRoute(normalized, 'session.active_list', {}, transportHost),
-    requestForRoute(normalized, 'subagent.roster', {}, transportHost)
+    requestForRoute(normalized, 'subagent.roster', {}, transportHost),
+    statusPromise
   ])
 
   if (activeRes.status === 'rejected' && rosterRes.status === 'rejected') {
@@ -916,13 +964,47 @@ async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()
 
   const activeAvailable = activeRes.status === 'fulfilled'
   const rosterAvailable = rosterRes.status === 'fulfilled'
+  const statusAvailable = statusRes.status === 'fulfilled' && Boolean(statusRes.value && typeof statusRes.value === 'object')
   const activeSessions = activeAvailable && Array.isArray(activeRes.value?.sessions) ? activeRes.value.sessions : []
   const rosterSessions = rosterAvailable && Array.isArray(rosterRes.value?.sessions) ? rosterRes.value.sessions : []
+  const statusSnapshot = statusAvailable ? statusRes.value : null
+
+  // Query in-memory prompt-cache warmth for the newest-active live sessions (bounded).
+  const usageTargets = activeSessions
+    .filter(item => item && typeof item === 'object' && text(item.id))
+    .map(item => ({
+      runtimeId: text(item.id),
+      storedId: text(item.session_key) || text(item.id),
+      lastActiveMs: toEpochMs(item.last_active ?? item.started_at)
+    }))
+    .sort((a, b) => b.lastActiveMs - a.lastActiveMs)
+    .slice(0, LIVE_USAGE_CAP)
+
+  const usageByStoredId = Object.create(null)
+  let usageChecked = 0
+  if (usageTargets.length > 0) {
+    const usageResults = await Promise.allSettled(
+      usageTargets.map(target => requestForRoute(normalized, 'session.usage', { session_id: target.runtimeId }, transportHost))
+    )
+    usageResults.forEach((res, idx) => {
+      if (res.status !== 'fulfilled' || !res.value || typeof res.value !== 'object') return
+      usageChecked += 1
+      const storedId = usageTargets[idx].storedId
+      const existing = usageByStoredId[storedId]
+      const nextWarm = toEpochMs(res.value.cache_warm_until ?? res.value.prompt_cache_warm_until)
+      const prevWarm = existing ? toEpochMs(existing.cache_warm_until ?? existing.prompt_cache_warm_until) : 0
+      if (!existing || nextWarm > prevWarm) {
+        usageByStoredId[storedId] = res.value
+      }
+    })
+  }
 
   return {
-    ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized),
+    ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized, { usageByStoredId, statusSnapshot }),
     activeAvailable,
-    rosterAvailable
+    rosterAvailable,
+    statusAvailable,
+    usageChecked
   }
 }
 
@@ -957,7 +1039,7 @@ function formatLiveActivityParts(liveActivity) {
   if (!c) return []
   const d = liveActivity.details || {}
   const parts = []
-  const hasActive = c.waiting > 0 || c.working > 0 || c.subagents > 0 || c.background > 0
+  const hasActive = (c.activeAgents > 0) || c.waiting > 0 || c.working > 0 || c.subagents > 0 || c.background > 0
 
   if (c.waiting > 0) {
     parts.push({
@@ -966,6 +1048,15 @@ function formatLiveActivityParts(liveActivity) {
       text: `${c.waiting} needs you`,
       title: formatListTooltip('Waiting for your decision or answer', d.waitingTitles),
       tone: 'warning'
+    })
+  }
+  if (c.activeAgents > 0) {
+    parts.push({
+      id: 'agents',
+      icon: 'robot',
+      text: `${c.activeAgents} agent${c.activeAgents === 1 ? '' : 's'}`,
+      title: `${c.activeAgents} active agent run${c.activeAgents === 1 ? '' : 's'} reported by the gateway`,
+      tone: 'accent'
     })
   }
   if (c.working > 0) {
@@ -1011,6 +1102,15 @@ function formatLiveActivityParts(liveActivity) {
       text: 'Idle',
       title: 'No active turns or background work on this agent',
       tone: 'quaternary'
+    })
+  }
+  if (c.hotCaches > 0) {
+    parts.push({
+      id: 'hot-cache',
+      icon: 'flame',
+      text: `${c.hotCaches} hot`,
+      title: formatListTooltip(`${c.hotCaches} session${c.hotCaches === 1 ? '' : 's'} with a hot prompt cache`, d.hotCacheTitles),
+      tone: 'success'
     })
   }
   if (c.inMemory > 0) {
@@ -2832,6 +2932,10 @@ const STATUS_BADGE_TONES = {
     color: 'var(--ui-accent)',
     backgroundColor: 'color-mix(in srgb, var(--ui-accent) 14%, transparent)'
   },
+  success: {
+    color: 'var(--ui-green)',
+    backgroundColor: 'color-mix(in srgb, var(--ui-green) 14%, transparent)'
+  },
   secondary: {
     color: 'var(--ui-text-secondary)',
     backgroundColor: 'color-mix(in srgb, var(--ui-text-secondary) 12%, transparent)'
@@ -2845,6 +2949,7 @@ const STATUS_BADGE_TONES = {
 const LIVE_PART_COLORS = {
   warning: 'var(--ui-status-warning, var(--ui-yellow))',
   accent: 'var(--ui-accent)',
+  success: 'var(--ui-green)',
   secondary: 'var(--ui-text-secondary)',
   muted: 'var(--ui-text-tertiary)',
   quaternary: 'var(--ui-text-quaternary)'
@@ -2908,6 +3013,21 @@ function SessionStatusIcons({ liveStatus }) {
         jsx('span', { children: String(liveStatus.background) })
       ]
     }, 'background'))
+  }
+
+  if (liveStatus.hotCache) {
+    const cacheLabel = liveStatus.hotCacheMinutes
+      ? `Hot prompt cache — ~${liveStatus.hotCacheMinutes}m left`
+      : 'Hot prompt cache'
+    badges.push(jsx('span', {
+      'data-status-icon': 'hot-cache',
+      role: 'img',
+      'aria-label': cacheLabel,
+      title: cacheLabel,
+      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
+      style: STATUS_BADGE_TONES.success,
+      children: jsx(Codicon, { name: 'flame', size: '0.6875rem' })
+    }, 'hot-cache'))
   }
 
   if (badges.length === 0) return null
