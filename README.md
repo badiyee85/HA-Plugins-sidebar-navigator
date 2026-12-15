@@ -38,7 +38,7 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-
 - **Saved Views (v0.9):** Type a filter (or pick tags), click **Save view**, and name it. The view appears as a chip under the search box; one click restores both the filter and the Projects/Timeline mode. Saving under an existing name updates that view. Up to 20 views per profile; delete with the **×** on a chip.
 
 **See**
-- **Live Status (v0.4):** Status dots on session rows show live state for the active profile (other profiles show a neutral dot).
+- **Live Status (v0.4, fixed in v0.10.2):** Each session row wears Desktop's own status dot: a turn in progress, a chat that waits for your answer, finished and unread, background work. It covers the chats on the machine the window is connected to, local or remote (before v0.10.2 a Desktop connected to a remote Hermes showed a neutral dot on every row). A chat on another connected machine shows a neutral dot.
 - **Profile Identity Badges (v0.5):** A coloured profile glyph sits beside the status indicator so you can tell which profile a session belongs to.
 
 **Act (right-click menus)**

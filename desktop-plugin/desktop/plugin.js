@@ -109,6 +109,7 @@ export {
   tagsMapFor,
   copyText,
   isActiveRoute,
+  isWindowMachineRoute,
   isSessionPinned,
   getSessionColorOverride,
   setSessionColorOverride,
@@ -976,6 +977,30 @@ function isActiveRoute(route) {
   if (!normalized || !owner) return false
   if (isLegacyRoute(normalized)) return normalized.profile === text(owner.profile)
   return normalized.connectionId === text(owner.connectionId) && normalized.profile === text(owner.profile)
+}
+
+// The registry id of the connection the Desktop window is on. Desktop can publish none
+// in `host.state.connectionId` for its primary path; `host.activeConnectionId()` (the
+// connection `host.request` hits) still names it.
+function windowConnectionId() {
+  const published = text(activeOwner()?.connectionId)
+  if (published) return published
+  try {
+    return typeof host.activeConnectionId === 'function' ? text(host.activeConnectionId()) : ''
+  } catch {
+    return ''
+  }
+}
+
+// Is this route on the machine the Desktop window is connected to? Desktop keeps one
+// live status store (what SessionStatusDot reads), keyed by stored chat id and fed from
+// that machine: a local or legacy route, or a route on the window's own connection.
+// A chat on another connected machine has no entry there.
+function isWindowMachineRoute(route) {
+  const normalized = normalizeRoute(route)
+  if (!normalized) return false
+  if (isLocalRoute(normalized)) return true
+  return normalized.connectionId === windowConnectionId()
 }
 
 async function copyText(value) {
@@ -2545,8 +2570,10 @@ function ProfileGlyph({ name, colorOverride, className }) {
 // ── Session Row with Context Menu ───────────────────────────────────────────
 
 function SessionStatusIndicator({ session, route, colorOverride }) {
-  const isLocal = isLocalRoute(route)
-  if (isLocal && typeof SessionStatusDot === 'function') {
+  // The official dot for every chat on the window's machine, local or remote (see
+  // isWindowMachineRoute). Gating on `mode: 'local'` left a Desktop that is connected
+  // to a remote Hermes with a neutral dot on every row.
+  if (isWindowMachineRoute(route) && typeof SessionStatusDot === 'function') {
     return jsx(SessionStatusDot, {
       storedSessionId: session.id,
       session,
@@ -2554,7 +2581,7 @@ function SessionStatusIndicator({ session, route, colorOverride }) {
     })
   }
 
-  // Cross-profile or fallback rendering:
+  // A chat on another connected machine: Desktop holds no live status for it.
   return jsx('span', {
     className: 'inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-(--ui-text-quaternary)',
     style: colorOverride ? { backgroundColor: colorOverride, opacity: 0.9 } : undefined
@@ -2607,11 +2634,13 @@ function SessionRow({ session, focused, project, allProjects, route }) {
     }
   }
 
-  const isLocal = isLocalRoute(route)
+  const onWindowMachine = isWindowMachineRoute(route)
   const busyMap = useValue(host?.state?.busyBySession) || {}
   // Hooks must run on every render: read the focused busy flag unconditionally.
   const focusedBusy = useValue(host?.state?.busy || idleBusyAtom)
-  const isBusy = Boolean(isLocal && session.id && (busyMap[session.id] || (isCurrent && focusedBusy)))
+  // Desktop keys busyBySession by RUNTIME id and a row holds the STORED id, so on a
+  // current Desktop only the focused chat can show the arc; the dot carries the rest.
+  const isBusy = Boolean(onWindowMachine && session.id && (busyMap[session.id] || (isCurrent && focusedBusy)))
 
   const selection = useValue(selectionAtom)
   const selectMode = Boolean(selection?.active)
