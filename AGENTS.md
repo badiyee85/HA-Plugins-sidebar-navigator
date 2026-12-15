@@ -43,7 +43,7 @@ This project complies strictly with the curated Hermes Plugin Catalog standards 
 
 ## Release and documentation flow
 A code change is not finished until the docs describe it. Follow this order for every change that alters behaviour, a backend call, a version or the disclosure.
-1. **Same change, same commit.** Put the docs update in the commit that changes the behaviour (or in the same pull request). Do not leave docs for "later": the history then shows code and docs together, and a revert takes both.
+1. **Same change, same commit.** Put the docs update in the commit that changes the behaviour (or in the same pull request). Do not leave docs for "later": the history then shows code and docs together, and a revert takes both. This is enforced, not advisory: `.githooks/pre-commit` (run by the shared guard in `~/.hermes/git-hooks/plugin-guard/pre-commit`) refuses a commit that changes `desktop-plugin/` without a `CHANGELOG.md` change. Do not use `--no-verify` to get round it.
 2. **Write in Conventional Commits.** Use `feat:`, `fix:`, `docs:`, `chore:`. One logical change per commit. Mark a breaking change with `!` and a `BREAKING CHANGE:` line.
 3. **Update these files, as far as the change touches them:**
    - `desktop-plugin/plugin.yaml`: version (semantic: fix = patch, feature = minor) and description.
@@ -51,7 +51,7 @@ A code change is not finished until the docs describe it. Follow this order for 
    - `PROJECT.md`: the `## Features (vX.Y.Z)` heading and the backend contract section.
    - `README.md`: the feature list, the comparison table and any step that changed. Every "official Desktop" claim names its shell and the commit it was checked against.
    - `plugin-catalog/ha-sidebar-navigator.yaml`: the reference copy (version, description, disclosure). It cannot hold its own commit hash, so its `sha` names the previous pinned commit.
-4. **Run the gate.** `node --loader ./tests/loader.mjs --test tests/*.test.mjs`. `tests/docs-in-sync.test.mjs` fails when the manifest version, CHANGELOG, PROJECT.md or the catalogue copy disagree.
+4. **Run the gate.** `node --loader ./tests/loader.mjs --test tests/*.test.mjs`. `tests/docs-in-sync.test.mjs` fails when the manifest version, CHANGELOG, PROJECT.md or the catalogue copy disagree. `tests/docs-with-code.test.mjs` fails when any commit not yet on `origin/main` changes `desktop-plugin/` without `CHANGELOG.md`, so the gate stops a bad commit before the push. The hook and the checker live in `.githooks/`; a new clone needs the shared guard on this machine for the hook to run, but the test runs anywhere.
 5. **Push the repository first** (plain `git push`; never force-push published history). Then read the remote back: `git fetch` and compare `git rev-parse HEAD origin/main`.
 6. **Tag the release** on the exact commit you will pin: `git tag -a vX.Y.Z -m "..."` and `git push origin vX.Y.Z`. Tags v0.9.3, v0.10.0 and v0.10.1 are on GitHub. The shared pre-push guard scans only commits not yet on the remote (and the tag message and tagger) for a new ref.
 7. **Update the catalogue** (a version bump only): open a one-file PR on `NousResearch/hermes-agent` that changes `version`, `sha` and the banner URL to the pushed commit. Use the noreply author address. Keep the disclosure true to the code.
