@@ -110,6 +110,8 @@ export async function startGateway({ tmpRoot } = {}) {
       return response?.result
     },
     seed: spec => raw('__seed__', spec),
+    // How many times Hermes refreshed the Nous account usage (one portal request each) since start.
+    portalCalls: async () => (await raw('__portal_calls__', {}))?.result?.count,
     async stop() {
       child.stdin.end()
       child.kill()

@@ -6,10 +6,11 @@
 // Scoped strictly to the polled route so another agent or machine never inherits status.
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
-import {
+import plugin, {
   AllRecentBrowser,
+  CACHE_WARM_EVENT_TYPES,
+  CACHE_WARM_MAX_ENTRIES,
   LIVE_ACTIVITY_POLL_MS,
-  LIVE_USAGE_CAP,
   LiveActivityBar,
   NavigatorShell,
   ProjectCard,
@@ -22,6 +23,8 @@ import {
   formatLiveActivityParts,
   liveActivityQuery,
   liveStatusForRow,
+  recordCacheWarmth,
+  resetCacheWarmth,
   summarizeLiveActivity,
   viewAtom
 } from '../desktop-plugin/desktop/plugin.js'
@@ -47,6 +50,7 @@ const defaults = {
 }
 
 afterEach(() => {
+  resetCacheWarmth()
   resetRouteMocks()
   setQueryMock(null)
   host.state.connectionId.set(defaults.connectionId)
@@ -173,7 +177,18 @@ test('summarizeLiveActivity handles exact 5-minute boundary, ms timestamps, and 
   assert.equal(liveStatusForRow(empty, routes.legacy, 'toString'), null, 'null-prototype map ignores Object.prototype keys')
 })
 
-test('fetchLiveActivity polls session.active_list, subagent.roster, session.usage and host.status', async () => {
+// What the gateway sends for a warm cache, in the three shapes it uses (see tests/live/usage_event_contract.py,
+// which proves these shapes against the gateway's own code):
+const usageTick = until => ({ type: 'session.usage', payload: { usage: { cache_warm_until: until } } })
+const turnEnd = until => ({ type: 'message.complete', payload: { usage: { cache_warm_until: until } } })
+const keepAlive = until => ({ type: 'session.usage', payload: { prompt_cache_warm_until: until } })
+const hear = (runtimeId, event) => recordCacheWarmth({ ...event, session_id: runtimeId })
+
+// Only these RPCs may run in the 10 s poll. `session.usage` is excluded on purpose: it also refreshes the
+// Nous account (one portal request per call, tests/live-backend.test.mjs counts them at the source).
+const POLL_RPCS = ['session.active_list', 'subagent.roster']
+
+test('fetchLiveActivity sends only session.active_list and subagent.roster, and reads cache warmth from events', async () => {
   const seen = []
   setRouteMockHandler(async (method, params, meta) => {
     seen.push({ method, params, route: meta?.route || null })
@@ -189,13 +204,11 @@ test('fetchLiveActivity polls session.active_list, subagent.roster, session.usag
     if (method === 'subagent.roster') {
       return { sessions: [{ session_id: 's-1', subagents: 1, background: 0, tasks: [{ subagent_id: 'sub-1', goal: 'Search', status: 'running', started_at: 999 }] }] }
     }
-    if (method === 'session.usage') {
-      if (params.session_id === 'rt-1') return { cache_warm_until: 1300 } // hot (+295s)
-      if (params.session_id === 'rt-2') return { prompt_cache_warm_until: 1065 } // hot (+60s, canonical key)
-      if (params.session_id === 'rt-3') return { cache_warm_until: 900 } // expired (cold)
-    }
     throw new Error(`unexpected ${method}`)
   })
+  hear('rt-1', usageTick(1300)) // hot (+295s)
+  hear('rt-2', keepAlive(1065)) // hot (+60s, keep-alive frame)
+  hear('rt-3', turnEnd(900)) // expired (cold)
 
   host.state.connectionId.set(WINDOW_CONN)
   host.status = async () => ({ active_agents: 2, active_sessions: 3, gateway_mode: 'multiplex' })
@@ -203,19 +216,14 @@ test('fetchLiveActivity polls session.active_list, subagent.roster, session.usag
     for (const r of [routes.legacy, routes.local, routes.remoteDefault]) {
       seen.length = 0
       const snap = await fetchLiveActivity(r, host, 1_005_000)
-      const methods = seen.map(c => c.method)
-      assert.ok(methods.includes('session.active_list'))
-      assert.ok(methods.includes('subagent.roster'))
-      const usageCalls = seen.filter(c => c.method === 'session.usage')
-      assert.deepEqual(usageCalls.map(c => c.params.session_id), ['rt-1', 'rt-2', 'rt-3'], 'queries usage by runtime id')
+      assert.deepEqual([...new Set(seen.map(c => c.method))].sort(), [...POLL_RPCS].sort(), 'the poll sends only the two cheap reads')
       assert.equal(snap.activeAvailable, true)
       assert.equal(snap.rosterAvailable, true)
       assert.equal(snap.statusAvailable, true)
-      assert.equal(snap.usageChecked, 3)
       assert.equal(snap.counts.activeAgents, 2)
       assert.equal(snap.counts.waiting, 1)
       assert.equal(snap.counts.subagents, 1)
-      assert.equal(snap.counts.hotCaches, 2, 'counts only live sessions whose cache_warm_until > now')
+      assert.equal(snap.counts.hotCaches, 2, 'counts only live sessions whose warm-until deadline is after now')
       assert.equal(snap.byStoredId['s-1'].hotCache, true)
       assert.equal(snap.byStoredId['s-1'].hotCacheMinutes, 5)
       assert.equal(snap.byStoredId['s-2'].hotCache, true)
@@ -229,38 +237,115 @@ test('fetchLiveActivity polls session.active_list, subagent.roster, session.usag
   }
 })
 
-test('fetchLiveActivity caps session.usage reads to LIVE_USAGE_CAP newest-active sessions and survives status/usage failures', async () => {
-  assert.equal(LIVE_USAGE_CAP, 20)
-  const many = Array.from({ length: 26 }, (_, i) => ({
-    id: `rt-${i}`,
-    session_key: `s-${i}`,
-    status: 'idle',
-    last_active: 1000 + i
-  }))
-  const usageIds = []
-  setRouteMockHandler(async (method, params) => {
-    if (method === 'session.active_list') return { sessions: many }
-    if (method === 'subagent.roster') return { sessions: [] }
-    if (method === 'session.usage') {
-      usageIds.push(params.session_id)
-      if (params.session_id === 'rt-25') throw new Error('transient usage err')
-      return { cache_warm_until: 2000 }
+test('the poll costs the same two reads for 1 or 60 live sessions, and survives a failing status read', async () => {
+  for (const count of [1, 60]) {
+    const many = Array.from({ length: count }, (_, i) => ({ id: `rt-${i}`, session_key: `s-${i}`, status: 'idle', last_active: 1000 + i }))
+    const seen = []
+    setRouteMockHandler(async method => {
+      seen.push(method)
+      if (method === 'session.active_list') return { sessions: many }
+      if (method === 'subagent.roster') return { sessions: [] }
+      throw new Error(`unexpected ${method}`) // session.usage / session.stats / session.account_usage would land here
+    })
+    many.forEach((_, i) => hear(`rt-${i}`, usageTick(2000)))
+    host.status = async () => { throw new Error('status offline') }
+    try {
+      for (const r of [routes.legacy, routes.local, routes.remoteDefault]) {
+        seen.length = 0
+        const snap = await fetchLiveActivity(r, host, 1_500_000)
+        assert.deepEqual(seen.sort(), [...POLL_RPCS].sort(), `${count} sessions on ${r.mode}: two reads, nothing per session`)
+        assert.equal(snap.statusAvailable, false)
+        assert.equal(snap.counts.activeAgents, null)
+        assert.equal(snap.counts.hotCaches, count, 'no cap is needed once warmth is free: every warm session shows')
+      }
+    } finally {
+      delete host.status
     }
-    throw new Error(`unexpected ${method}`)
-  })
-  host.status = async () => { throw new Error('status offline') }
-  try {
-    const snap = await fetchLiveActivity(routes.legacy, host, 1_500_000)
-    assert.equal(usageIds.length, LIVE_USAGE_CAP, 'never fans out past LIVE_USAGE_CAP')
-    assert.equal(usageIds[0], 'rt-25', 'picks newest-active sessions first')
-    assert.equal(usageIds[LIVE_USAGE_CAP - 1], 'rt-6')
-    assert.equal(snap.statusAvailable, false)
-    assert.equal(snap.counts.activeAgents, null)
-    assert.equal(snap.usageChecked, LIVE_USAGE_CAP - 1)
-    assert.equal(snap.counts.hotCaches, LIVE_USAGE_CAP - 1)
-  } finally {
-    delete host.status
   }
+})
+
+test('recordCacheWarmth reads the three frame shapes, the latest frame wins and a cold frame clears a warm one', async () => {
+  setRouteMockHandler(async method => (method === 'session.active_list'
+    ? { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'idle', last_active: 1000 }] }
+    : { sessions: [] }))
+  const hot = async () => (await fetchLiveActivity(routes.legacy, host, 1_005_000)).byStoredId['s-1'].hotCache
+
+  assert.equal(await hot(), false, 'no event heard yet: nothing is claimed')
+  hear('rt-1', usageTick(1300))
+  assert.equal(await hot(), true, 'a mid-turn usage tick (nested usage block)')
+  hear('rt-1', keepAlive(0))
+  assert.equal(await hot(), false, 'a keep-alive frame that says cold now clears the warm deadline')
+  hear('rt-1', turnEnd(1300))
+  assert.equal(await hot(), true, 'a message.complete frame (nested usage block)')
+  hear('rt-1', { type: 'session.usage', payload: { usage: { cache_warm_until: 900 }, prompt_cache_warm_until: 1300 } })
+  assert.equal(await hot(), false, 'the nested usage block wins over the top-level field, as in the Desktop')
+  hear('rt-1', { type: 'session.usage', payload: { prompt_cache_warm_until: 1300 } })
+  assert.equal(await hot(), true, 'the top-level field is read when there is no usage block')
+})
+
+test('recordCacheWarmth ignores frames that name no session or carry no usable deadline', async () => {
+  setRouteMockHandler(async method => (method === 'session.active_list'
+    ? { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'idle', last_active: 1000 }] }
+    : { sessions: [] }))
+  hear('rt-1', usageTick(1300))
+  for (const junk of [
+    undefined, null, {}, { payload: null }, { payload: 'x' },
+    { session_id: '', payload: { usage: { cache_warm_until: 0 } } },
+    { session_id: 'rt-1', payload: { usage: { cache_warm_until: 'soon' } } },
+    { session_id: 'rt-1', payload: { usage: { cache_warm_until: null } } },
+    { session_id: 'rt-1', payload: { usage: {} } },
+    { session_id: 'rt-1', payload: { text: 'hello' } }
+  ]) recordCacheWarmth(junk)
+  const snap = await fetchLiveActivity(routes.legacy, host, 1_005_000)
+  assert.equal(snap.byStoredId['s-1'].hotCache, true, 'junk frames leave the recorded deadline alone')
+})
+
+test('a frame for a session that is not live on the polled route never lights a row there', async () => {
+  setRouteMockHandler(async method => (method === 'session.active_list'
+    ? { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'idle', last_active: 1000 }] }
+    : { sessions: [] }))
+  hear('rt-other-agent', usageTick(1300))
+  const snap = await fetchLiveActivity(routes.legacy, host, 1_005_000)
+  assert.deepEqual(Object.keys(snap.byStoredId), ['s-1'])
+  assert.equal(snap.counts.hotCaches, 0)
+})
+
+test('the warmth record is bounded: the oldest sessions fall out, a refreshed one stays', async () => {
+  const total = CACHE_WARM_MAX_ENTRIES + 10
+  const ids = Array.from({ length: total }, (_, i) => `rt-${i}`)
+  hear('rt-0', usageTick(2000))
+  for (const id of ids.slice(1, CACHE_WARM_MAX_ENTRIES)) hear(id, usageTick(2000))
+  hear('rt-0', usageTick(2000)) // heard again: now the newest
+  for (const id of ids.slice(CACHE_WARM_MAX_ENTRIES)) hear(id, usageTick(2000))
+  setRouteMockHandler(async method => (method === 'session.active_list'
+    ? { sessions: ids.map(id => ({ id, session_key: `s-${id}`, status: 'idle', last_active: 1000 })) }
+    : { sessions: [] }))
+  const snap = await fetchLiveActivity(routes.legacy, host, 1_005_000)
+  assert.equal(snap.counts.hotCaches, CACHE_WARM_MAX_ENTRIES, 'never holds more than the cap')
+  assert.equal(snap.byStoredId['s-rt-0'].hotCache, true, 'a session heard again is kept')
+  assert.equal(snap.byStoredId['s-rt-1'].hotCache, false, 'the least recently heard session was dropped')
+})
+
+test('register() subscribes the warmth reader to the usage events through ctx.onEvent, and copes with a Desktop that lacks it', async () => {
+  const subscribed = []
+  plugin.register({
+    storage: { get: () => undefined, set: () => {}, remove: () => {} },
+    os: {},
+    register: () => {},
+    onEvent: (type, listener) => { subscribed.push({ type, listener }); return () => {} }
+  })
+  assert.deepEqual(subscribed.map(s => s.type).sort(), ['message.complete', 'session.usage'], 'the two frames that carry the deadline')
+  assert.deepEqual([...CACHE_WARM_EVENT_TYPES].sort(), ['message.complete', 'session.usage'])
+
+  // The registered listener is the one that fills the record.
+  setRouteMockHandler(async method => (method === 'session.active_list'
+    ? { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'idle', last_active: 1000 }] }
+    : { sessions: [] }))
+  subscribed[0].listener({ ...usageTick(1300), session_id: 'rt-1' })
+  assert.equal((await fetchLiveActivity(routes.legacy, host, 1_005_000)).byStoredId['s-1'].hotCache, true)
+
+  assert.doesNotThrow(() => plugin.register({ storage: { get: () => undefined, set: () => {}, remove: () => {} }, os: {}, register: () => {} }),
+    'an older Desktop without ctx.onEvent loads the plugin; hot flags simply stay off')
 })
 
 test('fetchLiveActivity degrades gracefully when only one RPC is supported, and rejects if both fail', async () => {

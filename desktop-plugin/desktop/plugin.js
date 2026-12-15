@@ -102,7 +102,10 @@ export {
   keepRecentRow,
   ALL_RECENT_LIMIT,
   LIVE_ACTIVITY_POLL_MS,
-  LIVE_USAGE_CAP,
+  CACHE_WARM_EVENT_TYPES,
+  CACHE_WARM_MAX_ENTRIES,
+  recordCacheWarmth,
+  resetCacheWarmth,
   QUIET_TURN_MS,
   summarizeLiveActivity,
   fetchLiveActivity,
@@ -788,11 +791,36 @@ async function fetchAllRecent(routes, transportHost = host) {
 // suffix icons (needs you, quiet, subagents with count, background processes).
 // Never dials idle agents; degrades gracefully if an older backend lacks one RPC.
 const LIVE_ACTIVITY_POLL_MS = 10 * 1000
-// Cap per-poll `session.usage` reads for hot prompt-cache counts to the newest-active live chats.
-const LIVE_USAGE_CAP = 20
 // Matches Desktop's SESSION_WATCHDOG_TIMEOUT_MS (5 minutes of silence on a working turn).
 const QUIET_TURN_MS = 5 * 60 * 1000
 const LIVE_ACTIVITY_PREFIX = [ID, 'live-activity']
+
+// Prompt-cache warmth comes from gateway EVENTS, never from an RPC. The `session.usage` RPC also
+// refreshes the Nous account (one portal request per call), so the poll must not send it. The
+// gateway already pushes the same `cache_warm_until` with each `session.usage` tick and each
+// `message.complete`, and the Desktop hands every event to plugins at no cost (`ctx.onEvent`).
+const CACHE_WARM_EVENT_TYPES = ['session.usage', 'message.complete']
+const CACHE_WARM_MAX_ENTRIES = 200
+// runtime session id -> deadline exactly as the gateway sent it (epoch seconds; 0 = cold now).
+const cacheWarmByRuntimeId = new Map()
+
+// Same read as the Desktop's own `usageFromTick`: the nested `usage` block, else the top-level field.
+function recordCacheWarmth(event) {
+  const runtimeId = text(event?.session_id)
+  const payload = event?.payload
+  if (!runtimeId || !payload || typeof payload !== 'object') return
+  const raw = payload.usage?.cache_warm_until ?? payload.usage?.prompt_cache_warm_until ?? payload.prompt_cache_warm_until
+  if (raw === null || raw === undefined || raw === '' || !Number.isFinite(Number(raw))) return
+  cacheWarmByRuntimeId.delete(runtimeId) // re-insert: the Map's order is the eviction order
+  cacheWarmByRuntimeId.set(runtimeId, Number(raw))
+  while (cacheWarmByRuntimeId.size > CACHE_WARM_MAX_ENTRIES) {
+    cacheWarmByRuntimeId.delete(cacheWarmByRuntimeId.keys().next().value)
+  }
+}
+
+function resetCacheWarmth() {
+  cacheWarmByRuntimeId.clear()
+}
 
 function toEpochMs(raw) {
   const value = Number(raw)
@@ -969,42 +997,22 @@ async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()
   const rosterSessions = rosterAvailable && Array.isArray(rosterRes.value?.sessions) ? rosterRes.value.sessions : []
   const statusSnapshot = statusAvailable ? statusRes.value : null
 
-  // Query in-memory prompt-cache warmth for the newest-active live sessions (bounded).
-  const usageTargets = activeSessions
-    .filter(item => item && typeof item === 'object' && text(item.id))
-    .map(item => ({
-      runtimeId: text(item.id),
-      storedId: text(item.session_key) || text(item.id),
-      lastActiveMs: toEpochMs(item.last_active ?? item.started_at)
-    }))
-    .sort((a, b) => b.lastActiveMs - a.lastActiveMs)
-    .slice(0, LIVE_USAGE_CAP)
-
+  // Prompt-cache warmth: read what the events recorded for this route's live sessions. No RPC.
   const usageByStoredId = Object.create(null)
-  let usageChecked = 0
-  if (usageTargets.length > 0) {
-    const usageResults = await Promise.allSettled(
-      usageTargets.map(target => requestForRoute(normalized, 'session.usage', { session_id: target.runtimeId }, transportHost))
-    )
-    usageResults.forEach((res, idx) => {
-      if (res.status !== 'fulfilled' || !res.value || typeof res.value !== 'object') return
-      usageChecked += 1
-      const storedId = usageTargets[idx].storedId
-      const existing = usageByStoredId[storedId]
-      const nextWarm = toEpochMs(res.value.cache_warm_until ?? res.value.prompt_cache_warm_until)
-      const prevWarm = existing ? toEpochMs(existing.cache_warm_until ?? existing.prompt_cache_warm_until) : 0
-      if (!existing || nextWarm > prevWarm) {
-        usageByStoredId[storedId] = res.value
-      }
-    })
+  for (const item of activeSessions) {
+    const runtimeId = text(item?.id)
+    if (!runtimeId || !cacheWarmByRuntimeId.has(runtimeId)) continue
+    const storedId = text(item.session_key) || runtimeId
+    const warmUntil = cacheWarmByRuntimeId.get(runtimeId)
+    const known = usageByStoredId[storedId]
+    if (!known || warmUntil > known.cache_warm_until) usageByStoredId[storedId] = { cache_warm_until: warmUntil }
   }
 
   return {
     ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized, { usageByStoredId, statusSnapshot }),
     activeAvailable,
     rosterAvailable,
-    statusAvailable,
-    usageChecked
+    statusAvailable
   }
 }
 
@@ -4250,6 +4258,9 @@ export default {
         }
       })
     }
+
+    // Hot prompt-cache flags come from the usage events the Desktop already receives: no RPC, no account refresh.
+    for (const type of CACHE_WARM_EVENT_TYPES) ctx.onEvent?.(type, recordCacheWarmth)
 
     // 1. Layout Pane: Can be docked on the left rail or stacked alongside sessions
     ctx.register({
