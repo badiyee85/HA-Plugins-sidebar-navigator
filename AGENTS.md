@@ -58,6 +58,10 @@ A code change is not finished until the docs describe it. Follow this order for 
 8. **Docs-only follow-up** is allowed after the fact, as a separate `docs:` commit on top. It does not move the catalogue pin unless the marketplace page text must change.
 9. **Check what stays stale** and say so in the docs: screenshots, and any claim about the official Desktop that you did not re-check.
 
+## Learned rules (confirmed)
+- **Never call `session.usage` from a poll or a loop (maintainer review of v0.12.0, 2026-12-15).** Hermes also refreshes the Nous account on that call (one portal request each), so 20 sessions every 10 s cost 120 requests a minute. Read cache warmth from the `session.usage` and `message.complete` events through `ctx.onEvent`. The standalone wire has no `session.stats`; only the canonical wire has it.
+- **Count a backend call's cost at the source, not only the calls sent.** The live harness counts Nous portal fetches (`gw.portalCalls()`); a mocked test cannot see that cost. Any new RPC in a loop needs a counted test and a control call that makes the counter move.
+
 ## Testing Contract
 - Run everything from the repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs`.
 - Mocked-host tests (`tests/*.test.mjs`) prove what the plugin sends; `tests/live-backend.test.mjs` proves the real Hermes gateway accepts it. Any new backend RPC needs a live test, and a UI-visible feature needs one mutation check (break the behaviour, watch a named test fail, restore).
