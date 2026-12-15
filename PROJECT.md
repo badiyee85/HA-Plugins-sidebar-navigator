@@ -10,14 +10,14 @@
 ## Status
 **Maintenance mode (2026-12-03), with one exception (Badi, 2026-12-13): the All agents tab and the Timeline order fix (v0.10.0).** Everything else: no new features; fix only breakage from Desktop updates. Unique value: All agents list, tags, saved views, Timeline. Retire if Badi does not use them. Catalogue pin: PR NousResearch/hermes-agent#169264 (open, updated 2026-12-13 to v0.10.1, `43b2607`; it first pinned v0.10.0, `44ee8e9`).
 
-## Features (v0.10.1)
+## Features (v0.10.2)
 - **All agents tab (v0.10):** one newest-activity-first list of chats across every agent (`AllRecentBrowser`, `fetchAllRecent`). First tab when `host.listPersistedSessions` exists, otherwise the plugin opens on Projects. No bulk select, saved views or New session in this tab (they are per agent).
 - Complete project session lists in one inner-scrolling card (up to 2,000 sessions per project). Official Desktop also lifts its 3-item preview now, so this is no longer a differentiator.
 - Search across all projects and sessions (title, preview, ID).
 - Projects view and the Timeline (one profile, newest *activity* first since v0.10; it sorted by creation time before).
 - Profile/connection browsing via the *Browse profile* selector, with legacy single-profile fallback and surfaced backend error reasons.
 - Direct navigation to any session; expandable / collapsible project blocks.
-- Live session status dots and profile identity badges (v0.4–0.5).
+- Live session status dots and profile identity badges (v0.4–0.5). Since v0.10.2 the dot is Desktop's own `SessionStatusDot` for every chat on the machine the window is connected to (`isWindowMachineRoute`: a local or legacy route, or a route on the window's connection); see "Live status" below.
 - Session tagging with colour-coded pills and a tag filter bar (v0.6).
 - Context menus on sessions, projects, and the Navigator root; Where chooser for starting a session in Home or a chosen project (v0.7).
 - Bulk select mode (v0.8): multi-select across a project or the Timeline, then tag / move / archive / delete in one action. Per-profile scope, running sessions skipped, partial failures stay selected.
@@ -64,6 +64,15 @@
 - The Navigator prefetches the Timeline's session list (`prefetchTimeline`, same definition as the Timeline via `sessionListQuery`) when a profile is selected, so switching to Timeline shows rows at once. The prefetch is one fetch and adds no poll.
 - Measured backend cost on a real store: `session.list` 8-43 ms, `projects.tree` 17-112 ms, `profiles.list` 18-546 ms. The plugin-side harness (fake host, 400 ms roster stand-in) went from 461 ms to 60 ms for a Timeline click, with the roster lookup moved off the critical path. Not yet timed in the live app.
 
+## Live status (v0.10.2)
+- Desktop keeps one status store (`$sessionDotStateById`), keyed by stored chat id. It is fed by the window's own stream events and by a `session.active_list` poll on the window's gateway. `SessionStatusDot` is the only read a plugin has. The official sidebar draws it for every row, whichever agent owns the chat.
+- Until v0.10.1 `SessionStatusIndicator` drew it only for `mode: 'local'` (or legacy). Electron labels every route of a remote, SSH or Hermes Cloud connection `mode: 'remote'` (`electron/plugin-profile-routes.ts`), so a Desktop connected to a remote Hermes showed the neutral dot on every row. The gate is now `isWindowMachineRoute(route)`: local, legacy, or a route whose `connectionId` is the window's connection (`windowConnectionId`: `host.state.connectionId`, else `host.activeConnectionId()` when Desktop publishes none for its primary path). Route ids are registry source ids (`buildRegistryProfileRoutes`), the same ids both reads return.
+- Not `isActiveRoute`: `host.state.profile` follows the chat in focus (upstream `f05d8aa717`, 2026-12-10), so that gate would turn the dots of one agent grey each time a chat of another agent takes focus.
+- Which agents Desktop tracks on that machine is Desktop's decision (a shared backend lists every profile's live sessions; a per-profile socket lists its own). A row that Desktop has no state for draws the idle dot.
+- A chat on another connected machine keeps the neutral dot with the Navigator colour. Two agents on one machine that hold the same stored id would show the same dot; the official sidebar has the same property.
+- Known limit: `host.state.busyBySession` is keyed by RUNTIME session id. `SessionRow` (the arc), the project header's active count and `partitionBusy` (bulk skip) look it up by STORED id, so they match only on a Desktop that keys the map by stored id (none known). The arc still shows on the chat in focus through `host.state.busy`. The SDK exports no status read by stored id; a fix needs that export or a `session.active_list` read. The backend refuses `session.delete` for a live chat itself (`cannot delete an active session`).
+- Evidence (2026-12-14): `tests/session-status-live.test.mjs` renders `SessionRow` per route type (legacy, local, remote on the window's connection, another agent on it, remote on another connection); 3 of its tests fail on the v0.10.1 gate, and six mutations of the fix each fail a named test. Desktop code read at the installed checkout `3158e0779a`; upstream `main` `6cef38a0e2` checked by commit titles of `session-status-dot.tsx`, `session-dot-state.ts` and `sdk/index.ts` only. Not seen in a live Desktop window.
+
 ## Theme and styling
 - The app's stylesheet is built from the app's own source, so a utility class that only this plugin uses may produce no CSS. Colours that matter are set inline from theme variables. The active segment of the Projects / Timeline tabs and the profile chips (`segmentProps`) uses `--ui-control-active-background` (fallback `--chrome-action-hover`) with `--ui-text-primary`, like the sidebar's active row. The old accent fill with the inherited text colour gave about 3:1 contrast on the default light theme and 2.5:1 on a dark one; the new pair is about 12:1 (computed from Desktop's token formulas, not measured on screen). A ticked `SelectBox` wears the same tint with an accent tick. Surfaces that name `--ui-bg-subtle` (the tab track, the bulk toolbar, the WebUI-style project card, the search input) have no fill in this Desktop, which defines no such token; they are left as they are.
 
@@ -71,7 +80,7 @@
 - Left-rail pane (`navigator-pane`), full page route `/navigator`, sidebar nav item, and command-palette action *Sidebar Navigator: Open All Projects & Sessions*.
 
 ## Tests
-- Run from repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs` (165 tests: 152 against stubbed Desktop objects, 13 against the real Hermes gateway). The stubs record every hook call (`tests/hook-counter.mjs`), so a component that calls a hook conditionally (`SessionRow` once did) fails `tests/session-row-hooks.test.mjs`.
+- Run from repo root: `node --loader ./tests/loader.mjs --test tests/*.test.mjs` (192 tests: 177 against stubbed Desktop objects, 15 against the real Hermes gateway). The stubs record every hook call (`tests/hook-counter.mjs`), so a component that calls a hook conditionally (`SessionRow` once did) fails `tests/session-row-hooks.test.mjs`.
 
 ## Catalog pin
 - Authoritative pin lives upstream in `NousResearch/hermes-agent/plugin-catalog/ha-sidebar-navigator.yaml`. `plugin-catalog/ha-sidebar-navigator.yaml` here is a local reference copy and may lag the upstream pin.
