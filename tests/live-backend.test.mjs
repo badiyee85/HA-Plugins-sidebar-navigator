@@ -334,7 +334,7 @@ test('All agents reads the real /api/profiles/sessions rows and puts the chat re
   assert.deepEqual(report.sessions.map(r => r.id), ['tabby-chat', 'default-new', 'default-old'])
 })
 
-test('live activity polls the real session.active_list and subagent.roster handlers cleanly', { skip }, async () => {
+test('live activity polls the real session.active_list, subagent.roster and session.usage handlers cleanly', { skip }, async () => {
   useBackend()
   const [openId, idleStoredId] = await seed(2)
   const resumed = await gw.call('session.resume', { session_id: openId })
@@ -342,10 +342,12 @@ test('live activity polls the real session.active_list and subagent.roster handl
     const snap = await fetchLiveActivity(route, host)
     assert.equal(snap.activeAvailable, true, 'real gateway accepts session.active_list {}')
     assert.equal(snap.rosterAvailable, true, 'real gateway accepts subagent.roster {}')
+    assert.ok(snap.usageChecked >= 1, 'real gateway accepts session.usage { session_id: runtimeId } for live sessions')
     assert.ok(snap.counts.inMemory >= 1, 'live resumed session counted in gateway memory')
     const openLive = liveStatusForRow(snap, route, openId)
     assert.ok(openLive && openLive.inMemory, 'live entry indexed by stored session id')
     assert.equal(openLive.waiting, false)
+    assert.equal(openLive.hotCache, false, 'freshly resumed test session without model call has cold cache')
     assert.equal(liveStatusForRow(snap, route, idleStoredId), null, 'closed stored session is not listed as live')
   } finally {
     await gw.call('session.close', { session_id: resumed.session_id })

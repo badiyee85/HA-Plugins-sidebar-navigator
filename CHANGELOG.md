@@ -2,6 +2,11 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 0.12.0 (2026-12-15)
+- Added: **Active agents count** (`N agents`) in `LiveActivityBar` via `host.status()` (`/api/status` `active_agents`, covering multiplexed profiles on the connected server without dialling idle gateways).
+- Added: **Hot prompt-cache count** (`N hot` with flame icon) in `LiveActivityBar` and a compact **hot-cache flame badge** (`flame` in `--ui-green`, hover shows remaining minutes) on matching session rows, reading `cache_warm_until` / `prompt_cache_warm_until` from `session.usage` across the newest live sessions in gateway memory (capped at 20 per poll; never triggers model calls and degrades cleanly on older/failing sessions).
+- Disclosure: the 10-second live activity poll while Navigator is open now also calls `host.status()` (once per poll on the window's machine) and `session.usage` for up to 20 live sessions already returned by `session.active_list` (in-memory read only, no idle agents dialled).
+
 ## 0.11.0 (2026-12-15)
 - Added: **Live activity summary bar** (`LiveActivityBar`) inside Navigator showing the active agent's live state at a glance: chats waiting on you (`N needs you`), turns in progress (`N running`), quiet turns silent 5+ minutes (`N quiet`), running subagents (`N subagents`), background terminal processes (`N bg`), and concurrent live sessions in gateway memory (`N live`). Labels the polled agent when browsing **All agents** or another profile.
 - Added: **Title-suffix status icons** (`SessionStatusIcons`) on session rows for the active agent: **needs you** (`bell-dot` in warning ink when a turn is waiting for your decision or answer), **quiet** (`clock` when a working turn has been silent for 5+ minutes), **subagents** (`agent` with live count and task-goal tooltip), and **background processes** (`terminal` with live count).

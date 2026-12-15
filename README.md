@@ -4,7 +4,7 @@
 
 Session tools for **Hermes Desktop** that the official sidebar does not have: one flat list of the newest chats from **all agents**, a **live activity summary line** with **title-suffix status icons**, colour-coded **tags**, **saved views**, bulk actions and a per-agent **Timeline**.
 
-> **Status (2026-12-15, v0.11.0):** the maintenance freeze is lifted for two scopes: **All agents** + Timeline order (v0.10.0) and the **Live activity summary bar + title-suffix status icons** (v0.11.0). Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
+> **Status (2026-12-15, v0.12.0):** the maintenance freeze is lifted for two scopes: **All agents** + Timeline order (v0.10.0) and the **Live activity summary bar + title-suffix status icons** including active agents and hot prompt caches (v0.11.0–v0.12.0). Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
 
 ---
 
@@ -13,7 +13,7 @@ Session tools for **Hermes Desktop** that the official sidebar does not have: on
 |---|---|---|
 | Show all sessions in a project | Yes, in both shells | Yes (also inner-scrolling, up to 2,000) |
 | Flat newest-first list of recent chats | Classic shell only ("Show all profiles", then group by date). The new (default) shell has none. `⌘K` lists the 200 newest chats from all agents. | **Yes (v0.10):** the **All agents** tab (every agent, one list) and the **Timeline** (one profile). Both put the newest *activity* first. |
-| Live activity summary line & row status icons | Status dot per row and folded-group rollup; no global summary bar or title-suffix badges for needs-you, subagent counts, background jobs, or quiet turns. | **Yes (v0.11):** live summary bar (active agent) + compact title-suffix icons (`needs you`, `quiet`, `subagents` with count, `background` with count). |
+| Live activity summary line & row status icons | Status dot per row, folded-group rollup, and focused-chat cache pill; no global summary bar for active agents, subagents, hot caches, or row suffix badges. | **Yes (v0.11–v0.12):** live summary bar (`needs you`, `agents`, `running`, `quiet`, `subagents`, `bg`, `hot`, `live`) + compact title-suffix icons (`needs you`, `quiet`, `subagents`, `background`, `hot cache`). |
 | Session tags and tag filter | No (requests and a stale pull request exist upstream) | Yes |
 | Saved views | No | Yes |
 | Bulk select with tag, move, archive, delete | No (open pull request #162102) | Yes (overlaps the catalogue plugin `finder`) |
@@ -39,7 +39,7 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-
 - **Saved Views (v0.9):** Type a filter (or pick tags), click **Save view**, and name it. The view appears as a chip under the search box; one click restores both the filter and the Projects/Timeline mode. Saving under an existing name updates that view. Up to 20 views per profile; delete with the **×** on a chip.
 
 **See**
-- **Live Activity Summary & Status Icons (v0.11):** A compact live summary line below the search bar shows the active agent's current state at a glance (`N needs you · N running · N quiet · N subagents · N bg · N live`), and each matching row shows title-suffix icons for **needs you** (waiting for an approval or answer), **quiet** (running turn silent 5+ min), **subagents** (with live count), and **background processes** (with live count). Powered by two lightweight RPCs (`session.active_list` and `subagent.roster`) polled every 10 seconds on the active agent only while Navigator is open — never dials idle agents.
+- **Live Activity Summary & Status Icons (v0.11–v0.12):** A compact live summary line below the search bar shows current work at a glance (`N needs you · N agents · N running · N quiet · N subagents · N bg · N hot · N live`), and each matching row on the active agent shows title-suffix icons for **needs you** (waiting for an approval or answer), **quiet** (running turn silent 5+ min), **subagents** (with live count), **background processes** (with live count), and **hot prompt cache** (flame icon with remaining minutes on hover). Powered by `session.active_list`, `subagent.roster`, `host.status()`, and bounded in-memory `session.usage` (up to 20 live sessions) polled every 10 seconds while Navigator is open — never dials idle agents.
 - **Live Status (v0.4, fixed in v0.10.2, expanded in v0.11):** Each session row wears Desktop's own status dot (covering chats on the machine the window is connected to, local or remote). For the active agent, unfocused running, delegated, and background rows also show the moving activity arc. A chat on another connected machine shows a neutral dot.
 - **Profile Identity Badges (v0.5):** A coloured profile glyph sits beside the status indicator so you can tell which profile a session belongs to.
 

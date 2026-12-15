@@ -9,6 +9,7 @@ import test, { afterEach } from 'node:test'
 import {
   AllRecentBrowser,
   LIVE_ACTIVITY_POLL_MS,
+  LIVE_USAGE_CAP,
   LiveActivityBar,
   NavigatorShell,
   ProjectCard,
@@ -112,12 +113,14 @@ test('summarizeLiveActivity counts waiting, working, quiet, in-memory, subagents
 
   const snap = summarizeLiveActivity(active, roster, nowMs, routes.remoteDefault)
   assert.deepEqual(snap.counts, {
+    activeAgents: null,
     waiting: 1,
     working: 3, // s-work, s-quiet, s-start
     quiet: 1,   // only s-quiet: s-wait is waiting, s-start is starting, s-work is < 5m
     inMemory: 5,
     subagents: 2,
-    background: 3
+    background: 3,
+    hotCaches: 0
   })
 
   assert.equal(snap.byStoredId['s-wait'].waiting, true)
@@ -156,35 +159,107 @@ test('summarizeLiveActivity handles exact 5-minute boundary, ms timestamps, and 
   assert.equal(atBoundary.byStoredId['at-limit'].quietMinutes, 5)
 
   const empty = summarizeLiveActivity(null, undefined, nowMs, routes.legacy)
-  assert.deepEqual(empty.counts, { waiting: 0, working: 0, quiet: 0, inMemory: 0, subagents: 0, background: 0 })
+  assert.deepEqual(empty.counts, {
+    activeAgents: null,
+    waiting: 0,
+    working: 0,
+    quiet: 0,
+    inMemory: 0,
+    subagents: 0,
+    background: 0,
+    hotCaches: 0
+  })
   assert.deepEqual(Object.keys(empty.byStoredId), [])
   assert.equal(liveStatusForRow(empty, routes.legacy, 'toString'), null, 'null-prototype map ignores Object.prototype keys')
 })
 
-test('fetchLiveActivity polls session.active_list and subagent.roster on the given route', async () => {
+test('fetchLiveActivity polls session.active_list, subagent.roster, session.usage and host.status', async () => {
   const seen = []
   setRouteMockHandler(async (method, params, meta) => {
     seen.push({ method, params, route: meta?.route || null })
     if (method === 'session.active_list') {
-      return { sessions: [{ id: 'rt-1', session_key: 's-1', status: 'waiting', last_active: 1000, title: 'Needs OK' }] }
+      return {
+        sessions: [
+          { id: 'rt-1', session_key: 's-1', status: 'waiting', last_active: 1000, title: 'Needs OK' },
+          { id: 'rt-2', session_key: 's-2', status: 'idle', last_active: 990, title: 'Warm idle' },
+          { id: 'rt-3', session_key: 's-3', status: 'idle', last_active: 980, title: 'Cold idle' }
+        ]
+      }
     }
     if (method === 'subagent.roster') {
       return { sessions: [{ session_id: 's-1', subagents: 1, background: 0, tasks: [{ subagent_id: 'sub-1', goal: 'Search', status: 'running', started_at: 999 }] }] }
     }
+    if (method === 'session.usage') {
+      if (params.session_id === 'rt-1') return { cache_warm_until: 1300 } // hot (+295s)
+      if (params.session_id === 'rt-2') return { prompt_cache_warm_until: 1065 } // hot (+60s, canonical key)
+      if (params.session_id === 'rt-3') return { cache_warm_until: 900 } // expired (cold)
+    }
     throw new Error(`unexpected ${method}`)
   })
 
-  for (const r of [routes.legacy, routes.local, routes.remoteDefault]) {
-    seen.length = 0
-    const snap = await fetchLiveActivity(r, host, 1_005_000)
-    assert.deepEqual(seen.map(c => c.method).sort(), ['session.active_list', 'subagent.roster'])
-    assert.deepEqual(seen.map(c => c.params), [{}, {}])
-    assert.equal(snap.activeAvailable, true)
-    assert.equal(snap.rosterAvailable, true)
-    assert.equal(snap.counts.waiting, 1)
-    assert.equal(snap.counts.subagents, 1)
-    assert.equal(snap.route.connectionId, r.connectionId)
-    assert.equal(snap.route.profile, r.profile)
+  host.state.connectionId.set(WINDOW_CONN)
+  host.status = async () => ({ active_agents: 2, active_sessions: 3, gateway_mode: 'multiplex' })
+  try {
+    for (const r of [routes.legacy, routes.local, routes.remoteDefault]) {
+      seen.length = 0
+      const snap = await fetchLiveActivity(r, host, 1_005_000)
+      const methods = seen.map(c => c.method)
+      assert.ok(methods.includes('session.active_list'))
+      assert.ok(methods.includes('subagent.roster'))
+      const usageCalls = seen.filter(c => c.method === 'session.usage')
+      assert.deepEqual(usageCalls.map(c => c.params.session_id), ['rt-1', 'rt-2', 'rt-3'], 'queries usage by runtime id')
+      assert.equal(snap.activeAvailable, true)
+      assert.equal(snap.rosterAvailable, true)
+      assert.equal(snap.statusAvailable, true)
+      assert.equal(snap.usageChecked, 3)
+      assert.equal(snap.counts.activeAgents, 2)
+      assert.equal(snap.counts.waiting, 1)
+      assert.equal(snap.counts.subagents, 1)
+      assert.equal(snap.counts.hotCaches, 2, 'counts only live sessions whose cache_warm_until > now')
+      assert.equal(snap.byStoredId['s-1'].hotCache, true)
+      assert.equal(snap.byStoredId['s-1'].hotCacheMinutes, 5)
+      assert.equal(snap.byStoredId['s-2'].hotCache, true)
+      assert.equal(snap.byStoredId['s-2'].hotCacheMinutes, 1)
+      assert.equal(snap.byStoredId['s-3'].hotCache, false, 'expired deadline is cold')
+      assert.equal(snap.route.connectionId, r.connectionId)
+      assert.equal(snap.route.profile, r.profile)
+    }
+  } finally {
+    delete host.status
+  }
+})
+
+test('fetchLiveActivity caps session.usage reads to LIVE_USAGE_CAP newest-active sessions and survives status/usage failures', async () => {
+  assert.equal(LIVE_USAGE_CAP, 20)
+  const many = Array.from({ length: 26 }, (_, i) => ({
+    id: `rt-${i}`,
+    session_key: `s-${i}`,
+    status: 'idle',
+    last_active: 1000 + i
+  }))
+  const usageIds = []
+  setRouteMockHandler(async (method, params) => {
+    if (method === 'session.active_list') return { sessions: many }
+    if (method === 'subagent.roster') return { sessions: [] }
+    if (method === 'session.usage') {
+      usageIds.push(params.session_id)
+      if (params.session_id === 'rt-25') throw new Error('transient usage err')
+      return { cache_warm_until: 2000 }
+    }
+    throw new Error(`unexpected ${method}`)
+  })
+  host.status = async () => { throw new Error('status offline') }
+  try {
+    const snap = await fetchLiveActivity(routes.legacy, host, 1_500_000)
+    assert.equal(usageIds.length, LIVE_USAGE_CAP, 'never fans out past LIVE_USAGE_CAP')
+    assert.equal(usageIds[0], 'rt-25', 'picks newest-active sessions first')
+    assert.equal(usageIds[LIVE_USAGE_CAP - 1], 'rt-6')
+    assert.equal(snap.statusAvailable, false)
+    assert.equal(snap.counts.activeAgents, null)
+    assert.equal(snap.usageChecked, LIVE_USAGE_CAP - 1)
+    assert.equal(snap.counts.hotCaches, LIVE_USAGE_CAP - 1)
+  } finally {
+    delete host.status
   }
 })
 
@@ -261,11 +336,27 @@ test('SessionStatusIcons renders needs-you, quiet, subagents with count, and bac
   assert.equal(textOf(badges[2]).trim(), '2', 'background badge shows the count')
 
   const quietOnly = SessionStatusIcons({
-    liveStatus: { waiting: false, working: true, quiet: true, quietMinutes: 7, subagents: 0, background: 0, tasks: [] }
+    liveStatus: { waiting: false, working: true, quiet: true, quietMinutes: 7, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 4, tasks: [] }
   })
   const quietBadges = collect(quietOnly, n => Boolean(n.props?.['data-status-icon']))
-  assert.deepEqual(quietBadges.map(b => b.props['data-status-icon']), ['quiet'])
+  assert.deepEqual(quietBadges.map(b => b.props['data-status-icon']), ['quiet', 'hot-cache'])
   assert.match(quietBadges[0].props.title, /7 min/)
+  assert.match(quietBadges[1].props.title, /4m left/)
+  assert.match(String(quietBadges[1].props.style?.color || ''), /--ui-green/)
+})
+
+test('SessionRow hot-cache icon appears on an idle warm chat without showing the running arc', () => {
+  host.state.connectionId.set(WINDOW_CONN)
+  const session = { id: 's-warm', title: 'Warm chat', message_count: 4 }
+  const tree = expand(SessionRow({
+    session,
+    focused: false,
+    route: routes.remoteDefault,
+    allProjects: [],
+    liveStatus: { waiting: false, working: false, quiet: false, quietMinutes: 0, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 3, tasks: [] }
+  }))
+  assert.equal(collect(tree, n => String(n.props?.className || '').includes('arc-row')).length, 0, 'warm idle chat does not spin the running arc')
+  assert.deepEqual(collect(tree, n => Boolean(n.props?.['data-status-icon'])).map(n => n.props['data-status-icon']), ['hot-cache'])
 })
 
 test('SessionRow renders title-suffix icons, drives unfocused running arc, and keeps hook order stable', () => {
@@ -323,26 +414,37 @@ test('LiveActivityBar renders active counts, idle state, scope label, and theme 
     ],
     [{ session_id: 'b', subagents: 2, background: 1, tasks: [{ goal: 'Lint' }] }],
     1_010_000,
-    routes.remoteDefault
+    routes.remoteDefault,
+    {
+      usageByStoredId: {
+        a: { cache_warm_until: 1300 },
+        b: { cache_warm_until: 1200 }
+      },
+      statusSnapshot: { active_agents: 2, gateway_mode: 'multiplex' }
+    }
   )
 
   const parts = formatLiveActivityParts(activeSnap)
-  assert.deepEqual(parts.map(p => p.id), ['waiting', 'working', 'quiet', 'subagents', 'background', 'in-memory'])
+  assert.deepEqual(parts.map(p => p.id), ['waiting', 'agents', 'working', 'quiet', 'subagents', 'background', 'hot-cache', 'in-memory'])
   assert.equal(parts[0].text, '1 needs you')
-  assert.equal(parts[1].text, '2 running')
-  assert.equal(parts[2].text, '1 quiet')
-  assert.equal(parts[3].text, '2 subagents')
-  assert.equal(parts[4].text, '1 bg')
-  assert.equal(parts[5].text, '3 live')
+  assert.equal(parts[1].text, '2 agents')
+  assert.equal(parts[2].text, '2 running')
+  assert.equal(parts[3].text, '1 quiet')
+  assert.equal(parts[4].text, '2 subagents')
+  assert.equal(parts[5].text, '1 bg')
+  assert.equal(parts[6].text, '2 hot')
+  assert.equal(parts[7].text, '3 live')
 
   const bar = LiveActivityBar({ liveActivity: activeSnap, showScope: true })
   const txt = textOf(bar)
   assert.match(txt, /default/)
   assert.match(txt, /1 needs you/)
+  assert.match(txt, /2 agents/)
   assert.match(txt, /2 running/)
   assert.match(txt, /1 quiet/)
   assert.match(txt, /2 subagents/)
   assert.match(txt, /1 bg/)
+  assert.match(txt, /2 hot/)
   assert.match(txt, /3 live/)
   assert.doesNotMatch(JSON.stringify(bar), /#[0-9a-f]{3,8}|rgb\(/i, 'no hardcoded colour literals')
 
@@ -350,10 +452,12 @@ test('LiveActivityBar renders active counts, idle state, scope label, and theme 
     [{ id: 'r1', session_key: 'a', status: 'idle', last_active: 1000 }],
     [],
     1_010_000,
-    routes.remoteDefault
+    routes.remoteDefault,
+    { usageByStoredId: { a: { cache_warm_until: 1200 } }, statusSnapshot: { active_agents: 0 } }
   )
   const idleBar = LiveActivityBar({ liveActivity: idleSnap, showScope: false })
   assert.match(textOf(idleBar), /Idle/)
+  assert.match(textOf(idleBar), /1 hot/)
   assert.match(textOf(idleBar), /1 live/)
 })
 
