@@ -8,7 +8,7 @@
 - **Target Surface:** Hermes Desktop App (`desktop-plugins/ha-sidebar-navigator/plugin.js`)
 
 ## Status
-**Maintenance mode (2026-12-03), with one exception (the owner, 2026-12-13): the All agents tab and the Timeline order fix (v0.10.0).** Everything else: no new features; fix only breakage from Desktop updates. Unique value: All agents list, tags, saved views, Timeline. Retire if the owner does not use them. Catalogue pin: PR NousResearch/hermes-agent#169264 (open, updated 2026-12-13 to v0.10.1, `43b2607`; it first pinned v0.10.0, `44ee8e9`).
+**Maintenance mode (2026-12-03), with one exception (the owner, 2026-12-13): the All agents tab and the Timeline order fix (v0.10.0).** Everything else: no new features; fix only breakage from Desktop updates. Unique value: All agents list, tags, saved views, Timeline. Retire if the owner does not use them. Catalogue pin: PR NousResearch/hermes-agent#169264 (open, updated 2026-12-14 to v0.10.2, `b78f366`; it first pinned v0.10.0, `44ee8e9`, then v0.10.1, `43b2607`).
 
 ## Features (v0.10.2)
 - **All agents tab (v0.10):** one newest-activity-first list of chats across every agent (`AllRecentBrowser`, `fetchAllRecent`). First tab when `host.listPersistedSessions` exists, otherwise the plugin opens on Projects. No bulk select, saved views or New session in this tab (they are per agent).
