@@ -43,6 +43,7 @@ Dates are commit dates. Newest first. Older versions: see `git log`.
 - Fixed: readable colours for the active tab and a ticked box, from Desktop's theme tokens.
 - Fixed: the Timeline loads stored history from every gateway (standalone and canonical).
 - Docs (2026-12-03): maintenance mode; README states what the official Desktop covers.
+- Thanks (added 2026-12-22): [harukaxxxx](https://github.com/harukaxxxx/HA-Plugins-sidebar-navigator) repaired four of these faults first, in their copy of this plugin (6 November): the project folder and the row hook order (0.9.2), the theme colours and the Timeline history (0.9.3). We did not name them at the time.
 
 ## 0.9.2 (2026-11-30)
 - Fixed: a project session starts in the project folder, and the plugin says so when a project has none.
