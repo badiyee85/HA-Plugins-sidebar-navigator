@@ -8,6 +8,9 @@ Session tools for **Hermes Desktop** that the official sidebar does not have: on
 
 ---
 
+## Report a problem or ask for a feature
+Something is wrong, or something is missing? [Send a short report](https://github.com/badiyee85/HA-Plugins-sidebar-navigator/issues/new?template=feedback.yml). It takes a minute and you need a GitHub account. Complaints are welcome.
+
 ## What this plugin adds
 | Feature | Official Desktop v1.0.0 | This plugin |
 |---|---|---|

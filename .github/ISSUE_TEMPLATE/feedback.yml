@@ -1,0 +1,23 @@
+name: Report a problem or ask for a feature
+description: Tell me what is wrong or what you want in Sidebar Navigator.
+title: "[Feedback]: "
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong, or what do you want?
+      description: Plain words are fine. One problem for each report.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do before it happened?
+  - type: input
+    id: version
+    attributes:
+      label: Hermes Desktop version and computer
+      placeholder: "for example: Desktop 1.0.7, macOS"
+  - type: markdown
+    attributes:
+      value: "This report is public. Do not add chat text, keys, passwords or private names."
