@@ -4,7 +4,7 @@
 
 Session tools for **Hermes Desktop** that the official sidebar does not have: one flat list of the newest chats from **all agents**, a **live activity summary line** with **title-suffix status icons**, colour-coded **tags**, **saved views**, bulk actions and a per-agent **Timeline**.
 
-> **Status (2026-12-15, v0.12.1):** the maintenance freeze is lifted for two scopes: **All agents** + Timeline order (v0.10.0) and the **Live activity summary bar + title-suffix status icons** including active agents and hot prompt caches (v0.11.0–v0.12.1). Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
+> **Status (2026-12-23, v0.12.2):** v0.12.2 only repairs faults (see [CHANGELOG.md](CHANGELOG.md)). The maintenance freeze is lifted for two scopes: **All agents** + Timeline order (v0.10.0) and the **Live activity summary bar + title-suffix status icons** including active agents and hot prompt caches (v0.11.0–v0.12.1). Everything else stays in maintenance mode: we fix only what breaks when Desktop updates. Hermes Desktop lifted the 3-session project preview itself (2026-09-09), so this plugin no longer claims to fix that.
 
 ---
 
@@ -37,7 +37,7 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-
 
 **Find**
 - **Instant Search:** Live filter across titles, preview snippets, and session IDs as you type.
-- **Session Tags (v0.6):** Add up to 16 colour-coded tags per session (*Tags…* menu), then filter with the tag bar or `#tag` terms in the search box. Tags, colours and unread marks live in the plugin's own storage (`ctx.storage`), per profile route. Tags saved by older builds are imported automatically the first time you open a profile.
+- **Session Tags (v0.6):** Add up to 16 colour-coded tags per session (*Tags…* menu), then filter with the tag bar or `#tag` terms in the search box. Tags, colours and unread marks live in the plugin's own storage (`ctx.storage`), per profile route. Tags saved by older builds are imported automatically the first time you open a profile. If Desktop's storage is full, Navigator shows an error instead of a change that would be lost.
 
 - **Saved Views (v0.9):** Type a filter (or pick tags), click **Save view**, and name it. The view appears as a chip under the search box; one click restores both the filter and the Projects/Timeline mode. Saving under an existing name updates that view. Up to 20 views per profile; delete with the **×** on a chip.
 
@@ -50,8 +50,9 @@ Checked against Hermes `main` (2944df72c9) on 2026-12-09. Re-checked on 2026-12-
 - **Session menu:** New window, Rename, Pin, Mark unread, Appearance (colour), Copy ID, Tags, Branch, Export (JSON), Move to project, Archive, Delete.
   Pin and colour also update the real sidebar for the profile Desktop is currently showing (through `host.sessions`); for other profiles they are remembered by the Navigator only.
 - **Where chooser (v0.7):** *New session (choose location)…* on sessions, project cards, and the Navigator background opens a dialog to start a session in Home or any project, with a project filter.
+- **Archive:** Archive (one chat or in bulk) uses Hermes' own archive flag, so the chat moves to Desktop's Archived chats and you can restore it there. It needs a Hermes with `session.archive`; an older one shows an error. Versions before 0.12.2 hid the chat instead, and those chats stay hidden.
 - **Project menu:** New session, Open Cockpit, Copy path.
-- **Bulk actions (v0.8):** Click the checklist button in the header to enter select mode, tick sessions (or a whole project / the whole Timeline with the header checkbox), then **Tag…**, **Move…**, **Archive**, or **Delete** them in one go. Selection is scoped to one profile at a time. Sessions with a turn in flight are skipped, delete asks first, and anything that fails stays selected so you can retry.
+- **Bulk actions (v0.8):** Click the checklist button in the header to enter select mode, tick sessions (or a whole project / the whole Timeline with the header checkbox), then **Tag…**, **Move…**, **Archive**, or **Delete** them in one go. Selection is scoped to one profile at a time. Sessions with a turn in flight are skipped (the gateway of that profile says which ones run; if it does not answer, nothing is changed), delete asks first, and anything that fails stays selected so you can retry.
 
 ---
 

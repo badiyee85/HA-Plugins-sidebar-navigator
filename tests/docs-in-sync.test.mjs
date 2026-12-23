@@ -27,6 +27,13 @@ test('PROJECT.md describes the manifest version', () => {
   assert.match(read('PROJECT.md'), new RegExp(`## Features \\(v${manifestVersion.replaceAll('.', '\\.')}\\)`))
 })
 
+test('the catalogue reference copy pins the commit that PROJECT.md records as the upstream pin', () => {
+  const pin = read('PROJECT.md').match(/Catalogue pin:[^`]*?`([0-9a-f]{7,40})`/)?.[1]
+  assert.ok(pin, 'PROJECT.md names the upstream pin first after "Catalogue pin:"')
+  const sha = field(read('plugin-catalog/ha-sidebar-navigator.yaml'), 'sha')
+  assert.ok(sha.startsWith(pin), `the copy names ${sha.slice(0, 7)}, the upstream pin is ${pin}`)
+})
+
 test('the catalogue reference copy carries the manifest version and a full commit pin', () => {
   const entry = read('plugin-catalog/ha-sidebar-navigator.yaml')
   assert.equal(field(entry, 'version'), manifestVersion)
