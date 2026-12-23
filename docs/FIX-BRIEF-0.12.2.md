@@ -56,6 +56,7 @@ Source: `git log -S` on this repository.
 | E1 another client opens the chat during an export or rename | concurrent state | yes | borrowed-runtime, live-backend |
 | E2 nobody opens it: closed again, so that a later Delete works | states | yes (unchanged) | live-backend |
 | E3 another client opens it between the last check and the close | concurrent state | no (one round trip; the gateway has no conditional close) | none |
+| E4 canonical backend, a chat that is live elsewhere is resumed after a refusal: not closed | backends | yes | borrowed-runtime |
 | G1 single and bulk Delete, Archive, Move, Rename refresh All agents | callers | yes | all-recent-refresh |
 | H1 README command and the catalogue copy | documents | yes | live-backend, docs-in-sync |
 
