@@ -84,7 +84,7 @@ Must not change: C2, D4, D5, E2, the order of a batch, the Delete confirmation, 
 | `session.archive` accepts a live runtime id and a stored id | Hermes `tui_gateway/methods_session.py`, commit a6a705983d | EVIDENCED (live test) |
 | A close by a client marks the chat ended (`tui_close`), and an archive does not | `tui_gateway/session_lifecycle.py`, the same commit | EVIDENCED (live test) |
 | The canonical backend answers an old revision with `revision_conflict` and changes nothing | `gateway/session_controls.py`, `apps/desktop/src/api/canonical-protocol.ts`, the same commit | EVIDENCED (backend: source only; Desktop module run in a test) |
-| 0.21.1 and 0.21.4 have `session.active_list` and no `session.archive`; 0.21.7 has both | public release tags v2026.9.7, v2026.9.21, v0.21.7, read 2026-12-23 | EVIDENCED (source only) |
+| 0.21.1, 0.21.3 and 0.21.4 have `session.active_list` and no `session.archive`; 0.21.5 has no `session.archive`; 0.21.6 is the first release that has it | public release tags v2026.9.7, v2026.9.14, v2026.9.21, v2026.9.24, v0.21.6, read 2026-12-23 | EVIDENCED (source only) |
 | Desktop refuses an edit of a canonical chat that this window never resumed | `apps/desktop/src/api/canonical-protocol.ts`, the same commit | EVIDENCED (module run in a test) |
 | A new runtime record has equal `created_at` and `last_active` | the gateway sources of 0.21.1 to the current code | EVIDENCED (live test on the current code) |
 
