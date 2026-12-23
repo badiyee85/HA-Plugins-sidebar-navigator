@@ -91,7 +91,7 @@ cp -r desktop-plugin/* ~/.hermes/plugins/ha-sidebar-navigator/
 ```
 Or install directly from GitHub:
 ```bash
-hermes plugins install https://github.com/badiyee85/HA-Plugins-sidebar-navigator --subdir desktop-plugin
+hermes plugins install badiyee85/HA-Plugins-sidebar-navigator#desktop-plugin
 ```
 Press `Cmd/Ctrl + K` in Hermes Desktop and run **Reload desktop plugins**.
 
