@@ -28,7 +28,7 @@ Workspace: ~/projects/hermes-agent-upstream (separate clone; never edit ~/.herme
 - Suppression gate: a filter hides rows. It must never hide the active session, a session with a live turn, or a session awaiting input, and a thrown predicate must fail open (row stays visible).
 - Plan-freeze: after the plan gate passes, code follows it. If code shows the plan is wrong: stop, record, re-review.
 - Differential proof: revert the source change, keep the tests, the new tests must fail. End-to-end trace: from a plugin ctx.register call to a hidden row in the real sidebar list (windowed rows, pinned, search, project groups all honour it).
-- No push, no issue, no PR, no comment upstream without the owner's word. The account for Nous core is the owner's choice.
+- No push, no issue, no PR, no comment upstream without the owner's word. The GitHub account for a Nous core change is the owner's choice.
 
 ## Work graph
 A1 Look: map every place the sidebar assembles rows (flat list, pinned, projects, search, windowed rows, gateway groups). Output: one list of seams.
@@ -43,6 +43,6 @@ Fan-out: A and B share no files. B waits on A2 only for the hook shape.
 - B: plugin runs in the real Desktop on both shells with the A branch; README claims match code; value-check table dated.
 
 ## Open decisions (the owner)
-1. GitHub lane for the Nous core PR/issue (which account to use).
+1. Which GitHub account opens the Nous core PR or issue.
 2. May the agent post a feature issue first (CONTRIBUTING asks for a signal on larger work)? Needs a yes.
 3. Does the owner use tags or saved views today? (decides whether B keeps them.)

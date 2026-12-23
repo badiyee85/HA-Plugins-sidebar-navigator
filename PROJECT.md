@@ -3,7 +3,7 @@
 ## Overview
 - **Name:** HA-Plugins-sidebar-navigator
 - **Plugin ID:** `ha-sidebar-navigator`
-- **Maintainer:** the agent (for the owner)
+- **Maintainer:** badiyee85
 - **Primary Lane:** `badiyee85`
 - **Target Surface:** Hermes Desktop App (`desktop-plugins/ha-sidebar-navigator/plugin.js`)
 

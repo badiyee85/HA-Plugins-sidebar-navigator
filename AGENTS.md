@@ -18,7 +18,7 @@ Local operating contract for `HA-Plugins-sidebar-navigator`.
 
 ## GitHub Lane & Identity
 - **Repository:** `badiyee85/HA-Plugins-sidebar-navigator`
-- **Identity:** Always commit and push using the `badiyee85` GitHub identity. Never push with another account.
+- **Identity:** Always commit and push using the `badiyee85` GitHub identity. Never push with another GitHub identity.
 
 ## Hermes Plugin Catalog & Packaging Standards
 This project complies strictly with the curated Hermes Plugin Catalog standards (`NousResearch/hermes-agent/plugin-catalog`):
