@@ -133,7 +133,6 @@ export {
   focusAtom,
   bulkMutate,
   bulkTag,
-  partitionBusy,
   removeFromSelection,
   runBulk,
   selectionAtom,
@@ -2421,21 +2420,29 @@ async function runBulk(ids, worker) {
 }
 
 // A session with a turn in flight must not be archived, deleted or moved out
-// from under the agent. Only the local route can see busy state; remote routes
-// are passed through unchanged.
-function partitionBusy(ids, route) {
-  if (!isLocalRoute(route)) return { runnable: [...ids], skipped: [] }
-  const busy = readAtom(host?.state?.busyBySession) || {}
-  const runnable = []
-  const skipped = []
-  for (const id of ids) (busy[id] ? skipped : runnable).push(id)
-  return { runnable, skipped }
+// from under the agent. The route's own gateway says which ones run (local and remote
+// alike); Desktop's `busyBySession` cannot, because it is keyed by runtime id. Every
+// status except `idle` counts: working, starting, or waiting for an answer.
+async function busyStoredIds(route) {
+  let reason = 'the answer has no session list'
+  try {
+    const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh: true })
+    if (Array.isArray(active?.sessions)) {
+      return new Set(active.sessions
+        .filter(row => (text(row?.status).toLowerCase() || 'idle') !== 'idle')
+        .map(row => text(row.session_key) || text(row.id)))
+    }
+  } catch (error) {
+    reason = text(error?.message ?? error)
+  }
+  throw new Error(`Navigator could not read which chats are running, so nothing was changed: ${reason}`)
 }
 
 const BULK_ACTIONS = {
   archive: {
     verb: 'Archived',
-    run: (id, route) => archiveStoredSession(id, route)
+    // The batch already resolved the route fresh.
+    run: (id, route) => archiveStoredSession(id, route, { fresh: false })
   },
   delete: {
     verb: 'Deleted',
@@ -2462,17 +2469,15 @@ function summarizeBulk(verb, { done = [], failed = [], skipped = [] } = {}) {
 async function bulkMutate(action, ids, route, options = {}) {
   const spec = BULK_ACTIONS[action]
   if (!spec) throw new Error(`Unknown bulk action: ${action}`)
-  const { runnable, skipped } = partitionBusy(ids, route)
 
-  // Resolve the route fresh once; the rest of the batch reuses the cached catalog.
+  // The running check resolves the route fresh; the rest of the batch reuses the cached catalog.
   clearRouteCatalogCache()
-  let first = true
-  const result = await runBulk(runnable, async id => {
+  const busy = await busyStoredIds(route)
+  const skipped = ids.filter(id => busy.has(id))
+  const result = await runBulk(ids.filter(id => !busy.has(id)), id => {
     if (spec.run) return spec.run(id, route)
     const [method, params] = spec.build(id, options)
-    const fresh = first
-    first = false
-    return requestForRoute(route, method, params, host, undefined, { fresh })
+    return requestForRoute(route, method, params)
   })
 
   invalidateRoute(route)

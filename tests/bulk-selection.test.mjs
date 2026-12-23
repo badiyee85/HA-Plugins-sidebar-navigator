@@ -9,7 +9,6 @@ import {
   focusAtom,
   bulkTag,
   addToSelection,
-  partitionBusy,
   removeFromSelection,
   runBulk,
   selectionAtom,
@@ -35,12 +34,6 @@ const legacy = (profile = 'default') => ({
   profile,
   targetProfile: profile
 })
-const remote = {
-  connectionId: 'vds',
-  mode: 'remote',
-  profile: 'worker',
-  targetProfile: 'worker'
-}
 const EMPTY = { active: false, routeKey: '', ids: [] }
 
 function walk(node, visit) {
@@ -103,13 +96,13 @@ test('runBulk continues past a failing item and reports each outcome', async () 
   assert.equal(result.failed[0].error.message, 'boom')
 })
 
-test('partitionBusy skips running sessions on local routes only', () => {
-  reset()
-  host.state.busyBySession.set({ s2: true })
-  assert.deepEqual(partitionBusy(['s1', 's2', 's3'], legacy()), { runnable: ['s1', 's3'], skipped: ['s2'] })
-  // Busy state is only observable for the local profile; remote ids pass through.
-  assert.deepEqual(partitionBusy(['s1', 's2'], remote), { runnable: ['s1', 's2'], skipped: [] })
-})
+// What a gateway answers when no chat is open: the running check of a batch, and the borrowed
+// runtime (`rt-<id>`) that Archive uses for a chat that is not open.
+const noneOpen = (method, params) => {
+  if (method === 'session.active_list') return { sessions: [] }
+  if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
+  return undefined
+}
 
 test('bulkMutate archive archives each session once and prunes the selection', async () => {
   reset()
@@ -117,9 +110,7 @@ test('bulkMutate archive archives each session once and prunes the selection', a
   const calls = []
   setRouteMockHandler((method, params) => {
     if (method === 'session.archive') calls.push([method, params])
-    if (method === 'session.active_list') return { sessions: [] }
-    if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
-    return {}
+    return noneOpen(method, params) ?? {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2', 's3']))
 
@@ -135,9 +126,9 @@ test('bulkMutate archive archives each session once and prunes the selection', a
 test('bulkMutate keeps failed and skipped sessions selected so they can be retried', async () => {
   reset()
   const route = legacy()
-  host.state.busyBySession.set({ running: true })
   const calls = []
   setRouteMockHandler((method, params) => {
+    if (method === 'session.active_list') return { sessions: [{ id: 'rt-9', session_key: 'running', status: 'working' }] }
     calls.push(params.session_id)
     if (params.session_id === 'bad') throw new Error('backend refused')
     return {}
@@ -162,10 +153,11 @@ test('bulkMutate move targets the project directory for every session', async ()
   const calls = []
   setRouteMockHandler((method, params) => {
     calls.push([method, params])
-    return {}
+    return noneOpen(method, params) ?? {}
   })
   await bulkMutate('move', ['a', 'b'], route, { cwd: '/work/proj' })
   assert.deepEqual(calls, [
+    ['session.active_list', {}],
     ['session.workspace.move', { session_key: 'a', cwd: '/work/proj' }],
     ['session.workspace.move', { session_key: 'b', cwd: '/work/proj' }]
   ])
@@ -174,7 +166,7 @@ test('bulkMutate move targets the project directory for every session', async ()
 test('deleting the focused session navigates away; deleting others does not', async () => {
   reset()
   const route = legacy()
-  setRouteMockHandler(() => ({}))
+  setRouteMockHandler((method, params) => noneOpen(method, params) ?? {})
   // Legacy routes match a focused owner that has no connection id.
   const priorOwner = host.state.focusedSessionOwner.get()
   host.state.focusedSessionOwner.set({ connectionId: '', profile: 'default' })
@@ -252,10 +244,8 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const route = legacy()
   const calls = []
   setRouteMockHandler((method, params) => {
-    if (['session.archive', 'session.delete'].includes(method)) calls.push([method, params.session_id])
-    if (method === 'session.active_list') return { sessions: [] }
-    if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
-    return {}
+    if (['session.archive', 'session.set_hidden', 'session.delete'].includes(method)) calls.push([method, params.session_id])
+    return noneOpen(method, params) ?? {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2']))
   const bar = BulkBar({ route })
