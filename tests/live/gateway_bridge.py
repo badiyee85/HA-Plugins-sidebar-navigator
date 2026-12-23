@@ -10,7 +10,8 @@ one JSON request per stdin line with the gateway's real `handle_request` result.
 Special methods (not part of Hermes): `__seed__` {sessions: [{id, title?, cwd?, messages?}]},
 `__portal_calls__` {} -> {count}: Nous account refreshes since the bridge started,
 `__running__` {session_id, running}: sets the gateway's own turn flag on a live runtime (no model runs),
-`__lists__` {} -> {recent, archived}: ids in Desktop's two lists, read from the store the way they are.
+`__lists__` {} -> {recent, archived}: ids in Desktop's two lists, read from the store the way they are,
+`__row__` {session_id} -> {ended_at, end_reason, archived, hidden, pinned}: one stored chat, read the same way.
 """
 
 import json
@@ -54,6 +55,8 @@ def seed(spec):
             db.append_message(s["id"], "user" if i % 2 == 0 else "assistant", f"message {i} of {s['id']}")
         if s.get("title"):
             db.set_session_title(s["id"], s["title"])
+        if s.get("pinned"):
+            db._store.sessions.set_pinned(s["id"], True)
     # `touch`: ids that get one more message AFTER every session above exists, so their last
     # activity is newer than sessions that were created later.
     for sid in spec.get("touch", []):
@@ -75,7 +78,13 @@ def lists(_spec):
     return {"recent": recent, "archived": archived}
 
 
-SPECIAL = {"__running__": set_running, "__lists__": lists}
+def stored_row(spec):
+    row = SessionDB().get_session(spec["session_id"]) or {}
+    flags = {key: bool(row.get(key)) for key in ("archived", "hidden", "pinned")}
+    return {"ended_at": row.get("ended_at"), "end_reason": row.get("end_reason"), **flags}
+
+
+SPECIAL = {"__running__": set_running, "__lists__": lists, "__row__": stored_row}
 
 
 def main():

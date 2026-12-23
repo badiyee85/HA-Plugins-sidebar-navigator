@@ -36,8 +36,11 @@ Source: `git log -S` on this repository.
 | A2 bulk Archive | callers | yes | archive, bulk-selection, live-backend |
 | A3 Archive of an open, idle chat: archived, and stays open | states | yes | archive |
 | A4 older Hermes without `session.archive`: an error shows, the chat stays visible | versions | yes | archive |
-| A5 canonical backend, chat not resumed in this window: resumed first | backends | yes | live-backend (real Desktop protocol module) |
+| A5 canonical backend, chat not resumed in this window: resumed after the refusal | backends | yes | live-backend (real Desktop protocol module) |
 | A6 canonical backend, chat live on the backend but never resumed here: resumed after the refusal | backends | yes | live-backend |
+| A7 canonical backend, chat opened here before and changed elsewhere since (old revision): resumed after the refusal | backends | yes | archive, live-backend |
+| A8 Archive does not mark the chat ended (not open, open, pinned) | states | yes | live-backend |
+| A9 any other refusal: shown, no resume | failed state | yes | archive |
 | B1 bulk Move, Archive and Delete with a `working`, `waiting` or `starting` chat | states | yes | bulk-running, live-backend |
 | B2 the same on a legacy, a local and a remote route | routes | yes | bulk-running |
 | B3 the running list cannot be read, or has no list in it: nothing is sent, the selection stays | failed state | yes | bulk-running |
@@ -61,7 +64,7 @@ Mined from: the last 20 fix commits on `plugin.js`, a grep of every caller of `w
 ## Candidates
 1. Documents only: write the limits in the README. Fails A1, A2, B1, C1, D1, D3, E1, G1.
 2. Chosen: scoped changes at the present seams.
-   - F1: `session.archive` through `withStoredSession`, for the row and the bulk action. Never `session.set_hidden`.
+   - F1: `session.archive` with the stored id, for the row and the bulk action. Never `session.set_hidden`. Changed after the release review: the first form resumed and closed each chat, and the close marked it ended. `withStoredSession` is now only the answer to a refusal that needs a new revision (A5, A6, A7).
    - F2: one fresh `session.active_list` for each batch. A status other than `idle` is running. A failed read stops the batch.
    - F4: one route for the query, its key and the dialog.
    - F5: `withReadCache.set` reads the value back and throws. The import deletes the old copy only after that.
@@ -71,13 +74,15 @@ Mined from: the last 20 fix commits on `plugin.js`, a grep of every caller of `w
 4. A new module that owns runtimes, storage and routes. Cost: a refactor of most of the file in maintenance mode. No case needs it.
 
 ## Declared changes
-Must change: A1, A2, A3 (`session.archive`, in the archived list), A4 (error), A5, A6 (archived), B1, B2 (skipped), B3 (nothing sent, error), C1 (folders of the row's machine), D1, D2, D3 (error, old copy kept), E1 (not closed), G1 (All agents refreshed), H1.
+Must change: A1, A2, A3 (`session.archive`, in the archived list), A4 (error), A5, A6, A7 (archived), A8 (not ended), A9 (error), B1, B2 (skipped), B3 (nothing sent, error), C1 (folders of the row's machine), D1, D2, D3 (error, old copy kept), E1 (not closed), G1 (All agents refreshed), H1.
 Must not change: C2, D4, D5, E2, the order of a batch, the Delete confirmation, the poll, and every stored key.
 
 ## World claims
 | Claim | Source | Status |
 |---|---|---|
-| `session.archive` accepts a live runtime id | Hermes `tui_gateway/methods_session.py`, commit a6a705983d | EVIDENCED (live test) |
+| `session.archive` accepts a live runtime id and a stored id | Hermes `tui_gateway/methods_session.py`, commit a6a705983d | EVIDENCED (live test) |
+| A close by a client marks the chat ended (`tui_close`), and an archive does not | `tui_gateway/session_lifecycle.py`, the same commit | EVIDENCED (live test) |
+| The canonical backend answers an old revision with `revision_conflict` and changes nothing | `gateway/session_controls.py`, `apps/desktop/src/api/canonical-protocol.ts`, the same commit | EVIDENCED (backend: source only; Desktop module run in a test) |
 | 0.21.1 and 0.21.4 have `session.active_list` and no `session.archive`; 0.21.7 has both | public release tags v2026.9.7, v2026.9.21, v0.21.7, read 2026-12-23 | EVIDENCED (source only) |
 | Desktop refuses an edit of a canonical chat that this window never resumed | `apps/desktop/src/api/canonical-protocol.ts`, the same commit | EVIDENCED (module run in a test) |
 | A new runtime record has equal `created_at` and `last_active` | the gateway sources of 0.21.1 to the current code | EVIDENCED (live test on the current code) |

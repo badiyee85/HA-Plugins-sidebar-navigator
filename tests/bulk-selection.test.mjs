@@ -96,13 +96,8 @@ test('runBulk continues past a failing item and reports each outcome', async () 
   assert.equal(result.failed[0].error.message, 'boom')
 })
 
-// What a gateway answers when no chat is open: the running check of a batch, and the borrowed
-// runtime (`rt-<id>`) that Archive uses for a chat that is not open.
-const noneOpen = (method, params) => {
-  if (method === 'session.active_list') return { sessions: [] }
-  if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
-  return undefined
-}
+// What a gateway answers when no chat is open: the running check of a batch.
+const noneOpen = method => (method === 'session.active_list' ? { sessions: [] } : undefined)
 
 test('bulkMutate archive archives each session once and prunes the selection', async () => {
   reset()
@@ -110,13 +105,13 @@ test('bulkMutate archive archives each session once and prunes the selection', a
   const calls = []
   setRouteMockHandler((method, params) => {
     if (method === 'session.archive') calls.push([method, params])
-    return noneOpen(method, params) ?? {}
+    return noneOpen(method) ?? {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2', 's3']))
 
   const outcome = await bulkMutate('archive', ['s1', 's2', 's3'], route)
 
-  assert.deepEqual(calls, ['s1', 's2', 's3'].map(id => ['session.archive', { session_id: `rt-${id}`, archived: true }]))
+  assert.deepEqual(calls, ['s1', 's2', 's3'].map(id => ['session.archive', { session_id: id, archived: true }]))
   assert.deepEqual(outcome.done, ['s1', 's2', 's3'])
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [], 'completed ids leave the selection')
   assert.equal(host.lastNotification.kind, 'success')
@@ -153,7 +148,7 @@ test('bulkMutate move targets the project directory for every session', async ()
   const calls = []
   setRouteMockHandler((method, params) => {
     calls.push([method, params])
-    return noneOpen(method, params) ?? {}
+    return noneOpen(method) ?? {}
   })
   await bulkMutate('move', ['a', 'b'], route, { cwd: '/work/proj' })
   assert.deepEqual(calls, [
@@ -166,7 +161,7 @@ test('bulkMutate move targets the project directory for every session', async ()
 test('deleting the focused session navigates away; deleting others does not', async () => {
   reset()
   const route = legacy()
-  setRouteMockHandler((method, params) => noneOpen(method, params) ?? {})
+  setRouteMockHandler(method => noneOpen(method) ?? {})
   // Legacy routes match a focused owner that has no connection id.
   const priorOwner = host.state.focusedSessionOwner.get()
   host.state.focusedSessionOwner.set({ connectionId: '', profile: 'default' })
@@ -245,7 +240,7 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const calls = []
   setRouteMockHandler((method, params) => {
     if (['session.archive', 'session.set_hidden', 'session.delete'].includes(method)) calls.push([method, params.session_id])
-    return noneOpen(method, params) ?? {}
+    return noneOpen(method) ?? {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2']))
   const bar = BulkBar({ route })
@@ -253,7 +248,7 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const archive = find(bar, n => n.type === 'button' && n.props.title?.startsWith('Archive'))[0]
   archive.props.onClick() // fire-and-forget in the UI, so wait for the batch to settle
   await settle()
-  assert.deepEqual(calls, [['session.archive', 'rt-s1'], ['session.archive', 'rt-s2']])
+  assert.deepEqual(calls, [['session.archive', 's1'], ['session.archive', 's2']])
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
 
   // Delete is only reachable through the confirm dialog's onConfirm.

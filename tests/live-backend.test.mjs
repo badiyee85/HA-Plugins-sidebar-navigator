@@ -78,6 +78,7 @@ const listed = async () => (await gw.call('session.list', { limit: 100 })).sessi
 const titleOf = async id => (await listed()).find(s => s.id === id)?.title
 // Desktop's two chat lists, read from the real store.
 const lists = async () => (await gw.raw('__lists__')).result
+const storedRow = async id => (await gw.raw('__row__', { session_id: id })).result
 const setRunning = (runtime, running) => gw.raw('__running__', { session_id: runtime, running })
 const cwdOf = async id => {
   const tree = await gw.call('projects.tree', { preview_limit: 100 })
@@ -163,6 +164,30 @@ test('bulk archive moves the sessions from the recent list to the archived list 
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
 })
 
+// `hermes sessions prune` selects ended chats, so an Archive that ends a chat makes it a candidate.
+test('Archive does not mark a chat ended; Export and Rename of a chat that is not open do', { skip }, async () => {
+  useBackend()
+  const [stored, renamed, exported, open] = await seed(4)
+  const [pinned] = await seed(1, { pinned: true })
+  assert.deepEqual(await storedRow(pinned), { ended_at: null, end_reason: null, archived: false, hidden: false, pinned: true }, 'control')
+  const runtime = (await gw.call('session.resume', { session_id: open, lazy: true })).session_id
+
+  const outcome = await bulkMutate('archive', [stored, pinned, open], route)
+
+  assert.deepEqual([outcome.done, outcome.failed, outcome.skipped], [[stored, pinned, open], [], []])
+  for (const id of [stored, open]) {
+    assert.deepEqual(await storedRow(id), { ended_at: null, end_reason: null, archived: true, hidden: false, pinned: false }, id)
+  }
+  assert.deepEqual(await storedRow(pinned), { ended_at: null, end_reason: null, archived: true, hidden: false, pinned: true }, 'the pin stays')
+  assert.ok((await liveKeys()).includes(open), 'an open chat stays open')
+  await gw.call('session.close', { session_id: runtime })
+
+  // The README and the catalogue entry say this; the close is needed for a later Delete.
+  await renameSession({ id: renamed }, route, 'Renamed')
+  await fetchSessionMessages({ id: exported }, route)
+  for (const id of [renamed, exported]) assert.equal((await storedRow(id)).end_reason, 'tui_close')
+})
+
 test("the row menu's Archive puts the chat in the archived list, and Hermes can bring it back", { skip }, async () => {
   useBackend()
   const [id, open] = await seed(2)
@@ -176,6 +201,7 @@ test("the row menu's Archive puts the chat in the archived list, and Hermes can 
     assert.equal(host.lastNotification?.message, 'Session archived', String(host.lastNotificationError?.err))
     const { recent, archived } = await lists()
     assert.deepEqual([recent.includes(chat), archived.includes(chat)], [false, true])
+    assert.equal((await storedRow(chat)).ended_at, null, 'archived, not ended')
     delete host.lastNotification
   }
   assert.equal((await gw.call('session.history', { session_id: runtime })).messages.length, 4, 'an open chat stays open')
@@ -232,30 +258,51 @@ test('an exported chat can be deleted afterwards', { skip }, async () => {
 })
 
 // A canonical gateway is hosted and cannot run here, but the refusal that matters is made in
-// Desktop: its own protocol class refuses to edit a chat that this window never resumed.
-test("archive passes Desktop's own canonical protocol, also for a chat that is live but was never opened here", async t => {
+// Desktop: its own protocol class refuses to edit a chat that this window never resumed. The
+// second refusal is the backend's: Desktop knows the chat, but with an old revision.
+test("archive passes Desktop's own canonical protocol: never opened here, live elsewhere, open here, old revision", async t => {
   const desktop = await loadDesktopModule('api/canonical-protocol.ts')
   if (!desktop) return t.skip('no Hermes Desktop source checkout found')
-  for (const live of [false, true]) {
+  const cases = [
+    { name: 'never opened here', live: false, resumes: 1 },
+    { name: 'live, never opened here', live: true, resumes: 1 },
+    { name: 'open in this window', live: true, known: 7, resumes: 0 },
+    { name: 'opened here before, changed elsewhere since', live: false, known: 5, resumes: 1 }
+  ]
+  for (const { name, live, known, resumes } of cases) {
     resetRouteMocks()
     const protocol = new desktop.CanonicalDesktopProtocol()
+    const snapshot = revision => ({ session_id: 'c1', stored_session_id: 'c1', revision, execution_generation: 1, info: {} })
+    if (known) protocol.result('session.resume', protocol.prepare('session.resume', { session_id: 'c1' }), snapshot(known))
     const wire = []
     const owner = {
       'session.active_list': () => ({ sessions: live ? [{ id: 'c1', session_key: 'c1', status: 'idle', started_at: 1, last_active: 1 }] : [] }),
-      'session.resume': () => ({ session_id: 'c1', stored_session_id: 'c1', revision: 7, execution_generation: 1, info: {} }),
-      'session.mutate': params => ({ session_id: params.session_id, revision: 8 })
+      'session.resume': () => snapshot(7),
+      'session.mutate': params => {
+        // As gateway/session_controls.py answers: the reason is the message, the fences ride on it.
+        if (params.expected_revision !== 7) {
+          throw Object.assign(new Error('revision_conflict'), { data: { reason: 'revision_conflict', revision: 7, execution_generation: 1 } })
+        }
+        return { session_id: params.session_id, revision: 8 }
+      }
     }
     setRouteMockHandler(async (method, params) => {
       const prepared = protocol.prepare(method, params)
-      const name = protocol.wire(method, prepared)
-      wire.push([name, prepared])
-      if (!owner[name]) throw new Error('method_not_found')
-      return protocol.result(method, prepared, owner[name](prepared))
+      const sent = protocol.wire(method, prepared)
+      wire.push([sent, prepared])
+      if (!owner[sent]) throw new Error('method_not_found')
+      try {
+        return protocol.result(method, prepared, owner[sent](prepared))
+      } catch (error) {
+        protocol.failure(prepared, error)
+        throw error
+      }
     })
     const outcome = await bulkMutate('archive', ['c1'], route)
-    assert.deepEqual([outcome.done, outcome.failed], [['c1'], []], `live=${live}`)
-    const [edit] = wire.filter(([name]) => name === 'session.mutate')
-    assert.deepEqual([edit[1].operation, edit[1].payload, edit[1].expected_revision], ['archive', { archived: true }, 7])
+    assert.deepEqual([outcome.done, outcome.failed], [['c1'], []], name)
+    const edit = wire.filter(([sent]) => sent === 'session.mutate').at(-1)[1]
+    assert.deepEqual([edit.operation, edit.payload, edit.expected_revision], ['archive', { archived: true }, 7], name)
+    assert.equal(wire.filter(([sent]) => sent === 'session.resume').length, resumes, name)
   }
 })
 

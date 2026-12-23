@@ -2362,12 +2362,27 @@ async function moveSessionToProject(sessionId, project, route) {
   }
 }
 
+// A shared (canonical) backend takes an edit only with the chat's current revision, which a resume
+// gives to Desktop. Desktop itself refuses when this window never resumed the chat ("Session
+// revision unavailable"); the backend refuses an old revision ("revision_conflict"). Neither
+// refusal changed anything, so it is safe to resume and ask again.
+function needsResume(error) {
+  return /Session revision unavailable|revision_conflict/.test(String(error?.message ?? error ?? ''))
+}
+
 // The one archive path, for the row menu and for the bulk action. `session.archive` is the flag
 // behind Desktop's Archived chats. Never fall back to `session.set_hidden`: a hidden chat is in
-// neither list. The chat is resumed first because a canonical backend needs that (see above).
-function archiveStoredSession(sessionId, route, options) {
-  return withStoredSession(route, sessionId, runtimeId =>
-    requestForRoute(route, 'session.archive', { session_id: runtimeId, archived: true }), options)
+// neither list. The stored id goes first, open chat or not: a resume and close would mark the chat
+// ended, and `hermes sessions prune` selects ended chats.
+async function archiveStoredSession(sessionId, route, { fresh = true } = {}) {
+  const archive = (id, options) =>
+    requestForRoute(route, 'session.archive', { session_id: id, archived: true }, host, undefined, options)
+  try {
+    return await archive(sessionId, { fresh })
+  } catch (error) {
+    if (!needsResume(error)) throw error
+  }
+  return withStoredSession(route, sessionId, runtimeId => archive(runtimeId), { fresh: false })
 }
 
 async function archiveSession(sessionId, route) {

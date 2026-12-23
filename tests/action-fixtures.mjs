@@ -23,8 +23,9 @@ export const says = (node, label) => find(node, n => n.props?.children === label
 export const menuItem = (session, route, label) =>
   find(SessionRow({ session, focused: false, allProjects: [], route }), n => n.type === 'ContextMenuItem' && says(n, label))[0]
 
-// The gateway rules that matter here: only a live runtime id is accepted, a second resume of a
-// live chat returns the same runtime and moves `last_active`, and close ends it for everybody.
+// The gateway rules that matter here: title and history take a live runtime id only, archive also
+// takes a stored id, a second resume of a live chat returns the same runtime and moves
+// `last_active`, and close ends it for everybody.
 export function fakeGateway({ live = {}, refuse = {}, during = {} } = {}) {
   let clock = 100
   const runtimes = new Map()
@@ -47,12 +48,12 @@ export function fakeGateway({ live = {}, refuse = {}, during = {} } = {}) {
     state.calls.push([method, params])
     if (refuse[method]) throw new Error(refuse[method])
     during[method]?.(state)
-    const needsRuntime = ['session.archive', 'session.title', 'session.history'].includes(method)
+    const needsRuntime = ['session.title', 'session.history'].includes(method)
     if (needsRuntime && !runtimes.has(params.session_id)) throw new Error('session not found')
     if (method === 'session.active_list') return { sessions: [...runtimes.values()].map(row => ({ ...row })) }
     if (method === 'session.resume') return { session_id: state.resume(params.session_id).id }
     if (method === 'session.close') return { closed: runtimes.delete(params.session_id) }
-    if (method === 'session.archive') state.archived.push(runtimes.get(params.session_id).session_key)
+    if (method === 'session.archive') state.archived.push(runtimes.get(params.session_id)?.session_key ?? params.session_id)
     if (method === 'session.set_hidden') state.hidden.push(params.session_id)
     if (method === 'session.history') return { messages: [{ role: 'user', text: 'dummy' }] }
     return {}

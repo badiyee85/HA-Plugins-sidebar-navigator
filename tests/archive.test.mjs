@@ -17,7 +17,7 @@ test('A1 row Archive archives the chat and does not hide it', async () => {
   await settle()
   assert.deepEqual(gw.hidden, [], 'session.set_hidden removes the chat from both lists')
   assert.deepEqual(gw.archived, ['s1'])
-  assert.deepEqual(gw.sent('session.archive'), [{ session_id: 'rt-s1', archived: true }])
+  assert.deepEqual(gw.calls, [['session.archive', { session_id: 's1', archived: true }]], 'no resume and no close: a close marks the chat ended')
   assert.equal(host.lastNotification?.message, 'Session archived')
 })
 
@@ -32,7 +32,7 @@ test('A2 bulk Archive archives every chat and hides none', async () => {
   assert.deepEqual(selectionFor(selectionAtom.get(), legacy), [])
 })
 
-test('A3 Archive of a chat that is open uses its runtime and leaves it open', async () => {
+test('A3 Archive of a chat that is open leaves it open', async () => {
   reset()
   const gw = fakeGateway({ live: { s1: 'idle' } })
   await bulkMutate('archive', ['s1'], legacy)
@@ -54,4 +54,29 @@ test('A4 a Hermes without session.archive: an error shows and the chat is not hi
   assert.deepEqual(outcome.failed.map(f => f.id), ['s1'])
   assert.deepEqual(selectionFor(selectionAtom.get(), legacy), ['s1'], 'it stays selected')
   assert.deepEqual(gw.hidden, [])
+  assert.deepEqual(gw.sent('session.resume'), [], 'and no chat is opened for a call that cannot work')
+})
+
+test('A5 a refusal that asks for a new revision: the chat is resumed once, then archived', async () => {
+  // Desktop refuses before it sends (never resumed here); the backend refuses an old revision.
+  for (const refusal of ['Session revision unavailable; reopen the session before editing metadata', 'revision_conflict']) {
+    reset()
+    const refuse = { 'session.archive': refusal }
+    const gw = fakeGateway({ refuse, during: { 'session.resume': () => { delete refuse['session.archive'] } } })
+    const outcome = await bulkMutate('archive', ['s1'], legacy)
+    assert.deepEqual([outcome.done, outcome.failed], [['s1'], []], refusal)
+    assert.deepEqual(gw.sent('session.archive').map(params => params.session_id), ['s1', 'rt-s1'])
+    assert.equal(gw.sent('session.resume').length, 1)
+    assert.deepEqual([gw.archived, gw.hidden], [['s1'], []])
+  }
+})
+
+test('A6 every other refusal is shown, and the chat is not resumed for it', async () => {
+  for (const refusal of ['session not found', 'session_busy', 'timed out']) {
+    reset()
+    const gw = fakeGateway({ refuse: { 'session.archive': refusal } })
+    const outcome = await bulkMutate('archive', ['s1'], legacy)
+    assert.equal(outcome.failed[0].error.message, refusal)
+    assert.deepEqual(gw.calls.map(([method]) => method), ['session.active_list', 'session.archive'])
+  }
 })
