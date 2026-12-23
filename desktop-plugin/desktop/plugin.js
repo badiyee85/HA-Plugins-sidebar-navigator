@@ -4116,11 +4116,13 @@ function NavigatorShell({ onClose } = {}) {
     prefetchTimeline(selectedRoute)
   }, [selectedRouteKey])
 
-  // Query projects for WhereDialog when route is selected
+  // WhereDialog starts the session on this route, so its project list comes from the same one:
+  // a row in All agents can belong to another machine than the selected profile.
+  const whereRoute = whereState?.route || selectedRoute
   const projectsQuery = useQuery({
-    queryKey: queryKey(selectedRoute, 'projects.tree'),
-    queryFn: () => requestForRoute(selectedRoute, 'projects.tree'),
-    enabled: Boolean(selectedRoute && whereOpen),
+    queryKey: queryKey('where-projects', whereRoute),
+    queryFn: () => requestForRoute(whereRoute, 'projects.tree'),
+    enabled: Boolean(whereRoute && whereOpen),
     staleTime: ROUTE_CACHE_TTL_MS
   })
   const availableProjects = (projectsQuery.data?.projects || [])
@@ -4225,7 +4227,7 @@ function NavigatorShell({ onClose } = {}) {
           else openWhereDialog(selectedRoute)
         },
         projects: availableProjects,
-        route: whereState?.route || selectedRoute
+        route: whereRoute
       }),
       jsxs(ContextMenu, {
         children: [
