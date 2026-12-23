@@ -1670,11 +1670,10 @@ function toggleSessionTag(sessionId, tag, route) {
   const n = normalizeTag(tag)
   if (!sessionId || !n) return
   const cur = getSessionTags(sessionId, route)
-  if (cur.includes(n)) {
-    removeSessionTag(sessionId, n, route)
-  } else {
-    addSessionTag(sessionId, n, route)
-  }
+  reportStorageError('Failed to change the tag', () => {
+    if (cur.includes(n)) removeSessionTag(sessionId, n, route)
+    else addSessionTag(sessionId, n, route)
+  })
 }
 
 function getAllRouteTags(route) {

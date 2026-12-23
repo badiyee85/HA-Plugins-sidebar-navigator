@@ -15,6 +15,7 @@ import {
   readSessionTagsMap,
   setPluginStorage,
   toggleSessionPin,
+  toggleSessionTag,
   writeSessionTagsMap
 } from '../desktop-plugin/desktop/plugin.js'
 import { local, find, reset } from './action-fixtures.mjs'
@@ -69,6 +70,19 @@ test('D1 the tag dialog reports a tag that could not be saved, and keeps the sto
   find(dialog(), n => n.type === 'button' && n.props.children === '+ keep')[0].props.onClick()
   assert.equal(host.lastNotificationError, undefined)
   assert.deepEqual(getSessionTags('s1', local), ['first', 'keep'], 'control: with space it is saved')
+}))
+
+test('D1 a tag toggle that could not be saved is reported', () => withFullStorage(storage => {
+  storage.full = true
+  toggleSessionTag('s1', 'keep', local)
+  assert.match(String(host.lastNotificationError?.err?.message), /storage/i)
+  assert.deepEqual(getSessionTags('s1', local), [])
+
+  delete host.lastNotificationError
+  storage.full = false
+  toggleSessionTag('s1', 'keep', local)
+  assert.deepEqual(getSessionTags('s1', local), ['keep'], 'control: with space it is saved')
+  assert.equal(host.lastNotificationError, undefined)
 }))
 
 test('D1 a colour and a saved view that could not be saved are reported', () => withFullStorage(storage => {
