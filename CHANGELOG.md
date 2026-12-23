@@ -2,6 +2,9 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 0.12.2 (2026-12-23)
+- Fixed: **Export** and **Rename** no longer end a chat that you open at the same time. Navigator resumes a chat that is not open, does the work and closes it again. It now reads `session.active_list` first and leaves the chat open if another client resumed it. Before, the open window got "session not found".
+
 ## 0.12.1 (2026-12-15)
 - Fixed: the 10-second live activity poll no longer calls `session.usage`. Hermes also refreshes the Nous account usage on every `session.usage` call (one portal request each), so v0.12.0 could cause up to 120 account requests a minute for each busy route (20 sessions, 6 polls a minute) for a user signed in to Nous, with the sidebar open. Found in the catalogue review of v0.12.0 (NousResearch/hermes-agent#169264). The poll now sends `session.active_list` and `subagent.roster` only (plus `host.status()` on the window's machine), however many sessions are live.
 - Changed: the hot prompt-cache flag now comes from the usage events the Desktop already receives: the `session.usage` ticks and `message.complete` frames that carry `cache_warm_until`, heard through `ctx.onEvent`. The plugin sends no request for it. The 20-session cap is gone, because the read costs nothing. A session shows hot after its next usage event (a turn, or a keep-alive frame), and the flag moves at the next 10-second poll.

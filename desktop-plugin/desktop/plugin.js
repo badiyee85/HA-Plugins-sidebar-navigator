@@ -2191,15 +2191,22 @@ async function openSessionSafely(route, sessionId, intent = 'in-place') {
 // A stored session (what the Navigator lists) has no runtime id until it is
 // loaded, and the gateway's per-session calls (session.title, session.history)
 // only accept runtime ids; sent a stored id they answer "session not found".
-// withStoredSession borrows the live handle when the session is already open in
-// this window, and otherwise resumes it for the duration of `fn` and closes it
-// again. It never closes a handle it did not open: resuming a session that is
-// already live returns the SAME runtime id, so closing it would end the user's
-// open session.
-async function withStoredSession(route, storedId, fn) {
-  const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh: true })
+// withStoredSession borrows the live handle when the session is already open, and
+// otherwise resumes it for the duration of `fn` and closes it again. It never closes a
+// handle that somebody else uses: resuming a session that is already live returns the
+// SAME runtime id, so closing it would end the user's open session.
+async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
+  const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh })
   const open = (active?.sessions || []).find(row => row?.session_key === storedId)
-  if (open?.id) return fn(open.id)
+  if (open?.id) {
+    try {
+      return await fn(open.id)
+    } catch (error) {
+      // On a shared (canonical) backend a chat can be live although this window never resumed
+      // it. Desktop then refuses an edit before it sends anything: resume it and ask once more.
+      if (!String(error?.message ?? error ?? '').includes('Session revision unavailable')) throw error
+    }
+  }
 
   const resumed = await requestForRoute(route, 'session.resume', { session_id: storedId, lazy: true })
   const runtimeId = resumed?.session_id
@@ -2207,11 +2214,23 @@ async function withStoredSession(route, storedId, fn) {
   try {
     return await fn(runtimeId)
   } finally {
-    try {
-      await requestForRoute(route, 'session.close', { session_id: runtimeId })
-    } catch {
-      // Best effort: the backend reaps detached runtimes on its own.
-    }
+    if (!open?.id) await closeBorrowedSession(route, runtimeId)
+  }
+}
+
+// Ends a runtime that withStoredSession started, unless somebody opened the same chat in the
+// meantime. The gateway stamps a new runtime with equal `started_at` and `last_active`, and each
+// resume by a client moves `last_active`. Leaving every runtime open is not an option: it lives as
+// long as this window's connection, and Delete then answers "cannot delete an active session".
+async function closeBorrowedSession(route, runtimeId) {
+  try {
+    const active = await requestForRoute(route, 'session.active_list', {})
+    const row = (active?.sessions || []).find(item => item?.id === runtimeId)
+    // Without proof that the runtime is unused (a missing row or time), it stays open.
+    if (!Number.isFinite(row?.last_active) || !(row.last_active <= row.started_at)) return
+    await requestForRoute(route, 'session.close', { session_id: runtimeId })
+  } catch {
+    // Best effort: the backend ends the runtime when this window's connection closes.
   }
 }
 
