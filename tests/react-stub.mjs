@@ -13,7 +13,14 @@ export const useRef = value => {
   recordHook('useRef')
   return { current: value }
 }
+// State keeps its initial value unless a test maps it (setStateRunner), e.g. to render a
+// dialog as open or an input as filled.
+let stateRunner = null
+export function setStateRunner(runner) {
+  stateRunner = runner
+}
 export const useState = initial => {
   recordHook('useState')
-  return [typeof initial === 'function' ? initial() : initial, () => {}]
+  const value = typeof initial === 'function' ? initial() : initial
+  return [stateRunner ? stateRunner(value) : value, () => {}]
 }

@@ -1286,6 +1286,8 @@ function createMemoryStorage() {
 // colour / tags on every render, and ctx.storage parses JSON on every get, so
 // 500 rows meant thousands of parses. Writes update the cache; clear() drops it
 // (another window changed the stored value).
+// Desktop drops a write that does not fit (or is not allowed) without an error, so
+// set() reads the value back and throws: a change that is not stored must not look saved.
 function withReadCache(storage) {
   const cache = new Map()
   return {
@@ -1296,6 +1298,10 @@ function withReadCache(storage) {
     },
     set(key, value) {
       storage.set(key, value)
+      if (JSON.stringify(storage.get(key, null)) !== JSON.stringify(value)) {
+        cache.delete(key)
+        throw new Error('Desktop storage is full or blocked, so Navigator could not save this change.')
+      }
       cache.set(key, value)
     },
     remove(key) {
@@ -1314,11 +1320,14 @@ let pluginStorage = withReadCache(createMemoryStorage())
 let pluginOs = null
 // Routes whose legacy localStorage tags were already looked for this session.
 const legacyTagsChecked = new Set()
+// Routes whose legacy tags could not be stored yet: the legacy copy is the only one.
+const legacyTagsUnsaved = new Set()
 
 function setPluginContext(ctx) {
   if (ctx?.storage) {
     pluginStorage = withReadCache(ctx.storage)
     legacyTagsChecked.clear()
+    legacyTagsUnsaved.clear()
     tagsMapCache.clear()
   }
   pluginOs = ctx?.os ?? null
@@ -1327,6 +1336,7 @@ function setPluginContext(ctx) {
 function setPluginStorage(storage) {
   pluginStorage = withReadCache(storage || createMemoryStorage())
   legacyTagsChecked.clear()
+  legacyTagsUnsaved.clear()
   tagsMapCache.clear()
 }
 
@@ -1386,6 +1396,15 @@ async function copyWithToast(value, label) {
   if (ok) host.notify({ kind: 'success', message: `${label} copied to clipboard` })
   else host.notifyError?.(new Error('Clipboard is unavailable'), `Failed to copy ${label.toLowerCase()}`)
   return ok
+}
+
+// For click handlers that write Navigator's own storage: a failed write is shown.
+function reportStorageError(title, change) {
+  try {
+    change()
+  } catch (err) {
+    host.notifyError?.(err, title)
+  }
 }
 
 function readIdList(route, base) {
@@ -1527,19 +1546,37 @@ function cleanTagsMap(raw) {
 }
 
 // One-shot import of tags a pre-0.8.1 build saved in localStorage: move them into
-// ctx.storage, then delete the old entry so this never runs twice.
+// ctx.storage, then delete the old entry so this never runs twice. When the new copy
+// cannot be stored, the old entry stays, its tags still show, and the import runs again
+// at the next read or is completed by the next tag change that is stored.
 function migrateLegacyTags(route, key) {
   const legacyKey = storageKey(LEGACY_TAGS_STORAGE_BASE, route)
   if (!legacyKey || typeof window === 'undefined') return {}
+  let migrated
   try {
     const raw = window.localStorage?.getItem(legacyKey)
     if (!raw) return {}
-    const migrated = cleanTagsMap(JSON.parse(raw))
-    if (Object.keys(migrated).length) pluginStorage.set(key, migrated)
-    window.localStorage.removeItem(legacyKey)
-    return migrated
+    migrated = cleanTagsMap(JSON.parse(raw))
   } catch {
     return {}
+  }
+  try {
+    if (Object.keys(migrated).length) pluginStorage.set(key, migrated)
+  } catch {
+    legacyTagsUnsaved.add(key)
+    legacyTagsChecked.delete(key)
+    return migrated
+  }
+  dropLegacyTags(route, key)
+  return migrated
+}
+
+function dropLegacyTags(route, key) {
+  legacyTagsUnsaved.delete(key)
+  try {
+    window.localStorage.removeItem(storageKey(LEGACY_TAGS_STORAGE_BASE, route))
+  } catch {
+    // The stored copy wins from now on.
   }
 }
 
@@ -1583,6 +1620,11 @@ function writeSessionTagsMap(route, map) {
   const cleanMap = cleanTagsMap(map)
   if (Object.keys(cleanMap).length) pluginStorage.set(key, cleanMap)
   else pluginStorage.remove(key)
+  // This write holds the legacy tags too, or the user removed them.
+  if (legacyTagsUnsaved.has(key)) {
+    dropLegacyTags(route, key)
+    legacyTagsChecked.add(key)
+  }
   tagsMapCache.set(key, cleanMap)
   bumpTagsRevision()
 }
@@ -1797,7 +1839,11 @@ function saveView(route, { name, query, mode } = {}) {
   else if (views.length >= VIEWS_MAX) return { ok: false, reason: 'limit' }
   else views.push(view)
 
-  writeSavedViews(route, views)
+  try {
+    writeSavedViews(route, views)
+  } catch {
+    return { ok: false, reason: 'storage' }
+  }
   return { ok: true, view, replaced: existing >= 0 }
 }
 
@@ -1829,7 +1875,8 @@ function summarizeSaveView(result, name) {
     name: 'Give the view a name',
     query: 'Type a filter or pick a tag first',
     limit: `You can keep up to ${VIEWS_MAX} views. Delete one first`,
-    unavailable: 'Views are unavailable for this profile'
+    unavailable: 'Views are unavailable for this profile',
+    storage: 'Desktop storage is full or blocked, so the view was not saved'
   }
   return { kind: 'error', message: reasons[result.reason] || `Could not save “${normalizeViewName(name)}”` }
 }
@@ -1922,10 +1969,10 @@ function SavedViewsBar({ route, className }) {
               className: 'rounded-r-md px-1 py-0.5 text-(--ui-text-quaternary) hover:bg-(--chrome-action-hover) hover:text-(--ui-text-primary)',
               'aria-label': `Delete view ${view.name}`,
               title: 'Delete view',
-              onClick: () => {
+              onClick: () => reportStorageError('Failed to delete the view', () => {
                 deleteView(route, view.id)
                 host.notify({ kind: 'info', message: `Deleted view “${view.name}”` })
-              },
+              }),
               children: '×'
             })
           ]
@@ -2053,13 +2100,15 @@ function TagDialog({ open, onOpenChange, session, route }) {
   const handleAdd = (tagToAdd) => {
     const n = normalizeTag(tagToAdd || inputVal)
     if (!n || !sessionId) return
-    addSessionTag(sessionId, n, route)
-    setInputVal('')
+    reportStorageError('Failed to save the tag', () => {
+      addSessionTag(sessionId, n, route)
+      setInputVal('')
+    })
   }
 
   const handleRemove = (tagToRemove) => {
     if (!sessionId) return
-    removeSessionTag(sessionId, tagToRemove, route)
+    reportStorageError('Failed to remove the tag', () => removeSessionTag(sessionId, tagToRemove, route))
   }
 
   const handleToggle = (tagToToggle) => {
@@ -2571,9 +2620,11 @@ function BulkTagDialog({ open, onOpenChange, ids = [], route }) {
 
   const apply = (mode) => {
     if (!tag) return
-    host.notify(summarizeTag(tag, mode, bulkTag(ids, route, tag, mode)))
-    setInputVal('')
-    onOpenChange(false)
+    reportStorageError('Failed to save the tags', () => {
+      host.notify(summarizeTag(tag, mode, bulkTag(ids, route, tag, mode)))
+      setInputVal('')
+      onOpenChange(false)
+    })
   }
 
   return jsx(Dialog, {
@@ -3346,8 +3397,10 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                       clearLabel: 'No color',
                       onChange: (color) => {
                         haptic?.('selection')
-                        setColorOverride(color)
-                        setSessionColorOverride(session.id, color, route)
+                        reportStorageError('Failed to save the colour', () => {
+                          setSessionColorOverride(session.id, color, route)
+                          setColorOverride(color)
+                        })
                       },
                       swatches: PROFILE_SWATCHES,
                       value: colorOverride
