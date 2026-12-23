@@ -8,6 +8,7 @@ Dates are commit dates. Newest first. Older versions: see `git log`.
 - Fixed: **New session (choose location)** offers the project folders of the machine that it starts the session on. From a row of another machine, the dialog offered the folders of the selected machine.
 - Fixed: tags, colours, pins, unread marks and saved views no longer look saved when Desktop's storage is full. Desktop drops such a write without an error; Navigator now reads the value back and shows an error. The import of tags from before 0.8.1 deletes the old copy only after the new copy exists.
 - Fixed: **Export** and **Rename** no longer end a chat that you open at the same time. Navigator resumes a chat that is not open, does the work and closes it again. It now reads `session.active_list` first and leaves the chat open if another client resumed it. Before, the open window got "session not found".
+- Fixed: the **All agents** list refreshes after delete, archive, move, rename, branch and create.
 
 ## 0.12.1 (2026-12-15)
 - Fixed: the 10-second live activity poll no longer calls `session.usage`. Hermes also refreshes the Nous account usage on every `session.usage` call (one portal request each), so v0.12.0 could cause up to 120 account requests a minute for each busy route (20 sessions, 6 polls a minute) for a user signed in to Nous, with the sidebar open. Found in the catalogue review of v0.12.0 (NousResearch/hermes-agent#169264). The poll now sends `session.active_list` and `subagent.roster` only (plus `host.status()` on the window's machine), however many sessions are live.

@@ -1178,6 +1178,8 @@ function invalidateRoute(route) {
   queryClient.invalidateQueries({ queryKey: queryKey('projects-list', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('project-sessions', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('live-activity', route) })
+  // The All agents list shows this route's chats too.
+  queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
 }
 
 function setView(view) {
