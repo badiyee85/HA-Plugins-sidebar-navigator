@@ -10,13 +10,15 @@
 // They need a Hermes checkout with a working Python (see tests/live/gateway.mjs).
 // When none is found they SKIP with a reason instead of passing silently.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { after, before } from 'node:test'
 import plugin, {
+  SessionRow,
   bulkMutate,
+  bulkTag,
   addToSelection,
   recordCacheWarmth,
   resetCacheWarmth,
@@ -28,15 +30,18 @@ import plugin, {
   fetchSessionMessages,
   liveStatusForRow,
   orderByRecency,
+  readSessionTagsMap,
   renameSession,
   requestForRoute,
   resetSessionListWire,
   sessionListQuery,
   selectionAtom,
   selectionFor,
+  setPluginStorage,
   withStoredSession
 } from '../desktop-plugin/desktop/plugin.js'
 import { host, resetRouteMocks, setRouteMockHandler } from './sdk-stub.mjs'
+import { loadDesktopModule } from './live/desktop-module.mjs'
 import { liveBackendAvailable, runLivePython, startGateway } from './live/gateway.mjs'
 import { canonicalBackend } from './session-list-backends.mjs'
 
@@ -71,6 +76,13 @@ function useBackend() {
 
 const listed = async () => (await gw.call('session.list', { limit: 100 })).sessions
 const titleOf = async id => (await listed()).find(s => s.id === id)?.title
+// Desktop's two chat lists, read from the real store.
+const lists = async () => (await gw.raw('__lists__')).result
+const setRunning = (runtime, running) => gw.raw('__running__', { session_id: runtime, running })
+const cwdOf = async id => {
+  const tree = await gw.call('projects.tree', { preview_limit: 100 })
+  return tree.projects.find(p => (p.previewSessions || []).some(s => s.id === id))?.path
+}
 const liveKeys = async () => (await gw.call('session.active_list', {})).sessions.map(s => s.session_key)
 
 test('rename persists on a stored session and leaves no live runtime behind', { skip }, async () => {
@@ -132,7 +144,7 @@ test('branch creates a real stored copy with the same transcript and opens it', 
   await gw.call('session.close', { session_id: copied.session_id })
 })
 
-test('bulk archive hides the sessions in the real list and prunes the selection', { skip }, async () => {
+test('bulk archive moves the sessions from the recent list to the archived list and prunes the selection', { skip }, async () => {
   useBackend()
   const ids = await seed(3)
   selectionAtom.set(addToSelection(EMPTY, route, ids))
@@ -142,14 +154,172 @@ test('bulk archive hides the sessions in the real list and prunes the selection'
   assert.deepEqual(outcome.done.sort(), [...ids].sort())
   assert.deepEqual(outcome.failed, [])
   const visible = (await listed()).map(s => s.id)
-  for (const id of ids) assert.equal(visible.includes(id), false, `${id} is gone from the default list`)
+  const { recent, archived } = await lists()
+  for (const id of ids) {
+    assert.equal(visible.includes(id), false, `${id} is gone from the default list`)
+    assert.deepEqual([recent.includes(id), archived.includes(id)], [false, true], `${id} is in Archived chats`)
+  }
+  assert.deepEqual((await liveKeys()).filter(key => ids.includes(key)), [], 'no runtime is left behind')
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
+})
+
+test("the row menu's Archive puts the chat in the archived list, and Hermes can bring it back", { skip }, async () => {
+  useBackend()
+  const [id, open] = await seed(2)
+  const runtime = (await gw.call('session.resume', { session_id: open })).session_id
+  for (const chat of [id, open]) {
+    const items = SessionRow({ session: { id: chat, title: chat }, focused: false, allProjects: [], route })
+      .props.children[0].props.children[1].props.children
+    const archive = items.find(item => item?.props?.children?.[1]?.props?.children === 'Archive')
+    archive.props.onSelect()
+    for (let i = 0; i < 200 && !host.lastNotification && !host.lastNotificationError; i += 1) await new Promise(r => setTimeout(r, 25))
+    assert.equal(host.lastNotification?.message, 'Session archived', String(host.lastNotificationError?.err))
+    const { recent, archived } = await lists()
+    assert.deepEqual([recent.includes(chat), archived.includes(chat)], [false, true])
+    delete host.lastNotification
+  }
+  assert.equal((await gw.call('session.history', { session_id: runtime })).messages.length, 4, 'an open chat stays open')
+  await gw.call('session.close', { session_id: runtime })
+
+  await gw.call('session.archive', { session_id: id, archived: false })
+  assert.ok((await lists()).recent.includes(id), 'un-archive returns it')
+})
+
+test('bulk move, archive and delete leave a chat with a turn in flight alone', { skip }, async () => {
+  useBackend()
+  const [running, idle] = await seed(2)
+  const runtime = (await gw.call('session.resume', { session_id: running })).session_id
+  await setRunning(runtime, true)
+  try {
+    for (const action of ['move', 'archive', 'delete']) {
+      const outcome = await bulkMutate(action, action === 'move' ? [running, idle] : [running], route, { cwd: '/var' })
+      assert.deepEqual([outcome.skipped, outcome.failed], [[running], []], action)
+    }
+    assert.equal(await cwdOf(running), '/tmp', 'the running agent keeps its folder')
+    assert.equal(await cwdOf(idle), '/var', 'control: the other chat is moved')
+    assert.ok((await lists()).recent.includes(running))
+  } finally {
+    await setRunning(runtime, false)
+    await gw.call('session.close', { session_id: runtime })
+  }
+})
+
+test('a chat that a person opens during an export or a rename keeps working', { skip }, async () => {
+  for (const [method, run] of [
+    ['session.history', id => fetchSessionMessages({ id }, route)],
+    ['session.title', id => renameSession({ id }, route, `Renamed ${id}`)]
+  ]) {
+    useBackend()
+    const [id] = await seed()
+    let person
+    setRouteMockHandler(async (called, params) => {
+      const result = await gw.call(called, params)
+      if (called === method) person = (await gw.call('session.resume', { session_id: id })).session_id
+      return result
+    })
+    await run(id)
+    assert.equal((await gw.call('session.history', { session_id: person })).messages.length, 4, `${method}: not "session not found"`)
+    await gw.call('session.close', { session_id: person })
+  }
+})
+
+test('an exported chat can be deleted afterwards', { skip }, async () => {
+  useBackend()
+  const [id] = await seed()
+  await fetchSessionMessages({ id }, route)
+  const outcome = await bulkMutate('delete', [id], route)
+  assert.deepEqual([outcome.done, outcome.failed], [[id], []], 'the runtime of the export does not block the delete')
+})
+
+// A canonical gateway is hosted and cannot run here, but the refusal that matters is made in
+// Desktop: its own protocol class refuses to edit a chat that this window never resumed.
+test("archive passes Desktop's own canonical protocol, also for a chat that is live but was never opened here", async t => {
+  const desktop = await loadDesktopModule('api/canonical-protocol.ts')
+  if (!desktop) return t.skip('no Hermes Desktop source checkout found')
+  for (const live of [false, true]) {
+    resetRouteMocks()
+    const protocol = new desktop.CanonicalDesktopProtocol()
+    const wire = []
+    const owner = {
+      'session.active_list': () => ({ sessions: live ? [{ id: 'c1', session_key: 'c1', status: 'idle', started_at: 1, last_active: 1 }] : [] }),
+      'session.resume': () => ({ session_id: 'c1', stored_session_id: 'c1', revision: 7, execution_generation: 1, info: {} }),
+      'session.mutate': params => ({ session_id: params.session_id, revision: 8 })
+    }
+    setRouteMockHandler(async (method, params) => {
+      const prepared = protocol.prepare(method, params)
+      const name = protocol.wire(method, prepared)
+      wire.push([name, prepared])
+      if (!owner[name]) throw new Error('method_not_found')
+      return protocol.result(method, prepared, owner[name](prepared))
+    })
+    const outcome = await bulkMutate('archive', ['c1'], route)
+    assert.deepEqual([outcome.done, outcome.failed], [['c1'], []], `live=${live}`)
+    const [edit] = wire.filter(([name]) => name === 'session.mutate')
+    assert.deepEqual([edit[1].operation, edit[1].payload, edit[1].expected_revision], ['archive', { archived: true }, 7])
+  }
+})
+
+test("tags survive a full Desktop storage: the plugin runs on Desktop's own storage module", async t => {
+  const data = new Map()
+  let room = Infinity
+  const used = skipped => [...data].reduce((sum, [key, value]) => sum + (key === skipped ? 0 : key.length + value.length), 0)
+  const localStorage = {
+    getItem: key => (data.has(key) ? data.get(key) : null),
+    setItem: (key, value) => {
+      if (used(key) + key.length + value.length > room) throw new Error('QuotaExceededError')
+      data.set(key, String(value))
+    },
+    removeItem: key => { data.delete(key) }
+  }
+  globalThis.window = { localStorage, addEventListener() {} }
+  try {
+    const desktop = await loadDesktopModule('lib/storage.ts')
+    if (!desktop) return t.skip('no Hermes Desktop source checkout found')
+    const scoped = key => `hermes.plugin.ha-sidebar-navigator.${key}`
+    const storage = { // the body of Desktop's createPluginStorage (contrib/plugin.ts)
+      get: (key, fallback) => { const raw = desktop.readKey(scoped(key)); return raw === null ? fallback : JSON.parse(raw) },
+      set: (key, value) => desktop.writeKey(scoped(key), JSON.stringify(value)),
+      remove: key => desktop.writeKey(scoped(key), null)
+    }
+    const oldKey = 'hermes.desktop.sessionTags.v2.__legacy_active__.default'
+    data.set(oldKey, JSON.stringify(Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`chat-${i}`, ['important']]))))
+    const tagged = () => Object.keys(readSessionTagsMap(route)).length
+
+    room = used() + 100
+    for (const start of ['first', 'second']) {
+      setPluginStorage(storage)
+      assert.equal(tagged(), 200, `${start} start with almost full storage`)
+    }
+    assert.throws(() => bulkTag(['chat-1', 'chat-2'], route, 'keep'), /storage/i, 'a tag that is not saved is an error')
+
+    room = Infinity
+    setPluginStorage(storage)
+    assert.equal(tagged(), 200, 'imported once there is room')
+    assert.equal(data.has(oldKey), false)
+    setPluginStorage(storage)
+    assert.equal(tagged(), 200, 'and kept after a restart')
+  } finally {
+    delete globalThis.window
+    setPluginStorage(null)
+  }
+})
+
+test('the install commands in the README are accepted by Hermes and name this plugin', { skip }, () => {
+  const root = fileURLToPath(new URL('..', import.meta.url))
+  const commands = [...readFileSync(path.join(root, 'README.md'), 'utf8').matchAll(/^hermes (plugins install .+)$/gm)].map(m => m[1].split(/\s+/))
+  assert.equal(commands.length, 2, 'the catalogue command and the GitHub command')
+  const report = JSON.parse(runLivePython('install_route.py', [JSON.stringify(commands), root]))
+  for (const entry of report) assert.equal(entry.accepted, true, `${entry.command}: ${entry.problem}`)
+  const [github] = report.filter(entry => entry.url)
+  assert.match(github.url, /^https:\/\/github\.com\/badiyee85\/HA-Plugins-sidebar-navigator(\.git)?$/)
+  assert.deepEqual([github.subdir, github.is_plugin], ['desktop-plugin', true])
 })
 
 test('bulk delete removes stored sessions; one the user has open is refused and stays selected', { skip }, async () => {
   useBackend()
   const [gone, held] = await seed(2)
-  const runtime = (await gw.call('session.resume', { session_id: held })).session_id
+  // Lazy: an open chat whose agent is still being built is `starting`, and the plugin skips that one itself.
+  const runtime = (await gw.call('session.resume', { session_id: held, lazy: true })).session_id
   selectionAtom.set(addToSelection(EMPTY, route, [gone, held]))
 
   const outcome = await bulkMutate('delete', [gone, held], route)

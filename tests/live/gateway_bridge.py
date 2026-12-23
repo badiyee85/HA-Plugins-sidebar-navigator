@@ -8,7 +8,9 @@ one JSON request per stdin line with the gateway's real `handle_request` result.
  -> {"id": 1, "response": {"jsonrpc": "2.0", "id": "1", "result": {...} | "error": {...}}}
 
 Special methods (not part of Hermes): `__seed__` {sessions: [{id, title?, cwd?, messages?}]},
-`__portal_calls__` {} -> {count}: Nous account refreshes since the bridge started.
+`__portal_calls__` {} -> {count}: Nous account refreshes since the bridge started,
+`__running__` {session_id, running}: sets the gateway's own turn flag on a live runtime (no model runs),
+`__lists__` {} -> {recent, archived}: ids in Desktop's two lists, read from the store the way they are.
 """
 
 import json
@@ -59,6 +61,23 @@ def seed(spec):
     return {"seeded": len(spec.get("sessions", []))}
 
 
+def set_running(spec):
+    server._sessions[spec["session_id"]]["running"] = bool(spec["running"])
+    return {"running": bool(spec["running"])}
+
+
+def lists(_spec):
+    db = SessionDB()
+    recent, archived = (
+        [row["id"] for row in db.list_sessions_rich(limit=500, include_archived=only, archived_only=only, include_hidden=False)]
+        for only in (False, True)
+    )
+    return {"recent": recent, "archived": archived}
+
+
+SPECIAL = {"__running__": set_running, "__lists__": lists}
+
+
 def main():
     for line in sys.stdin:
         line = line.strip()
@@ -68,6 +87,8 @@ def main():
         try:
             if req["method"] == "__seed__":
                 response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": seed(req.get("params", {}))}
+            elif req["method"] in SPECIAL:
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": SPECIAL[req["method"]](req.get("params", {}))}
             elif req["method"] == "__portal_calls__":
                 response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": dict(PORTAL_CALLS)}
             else:
