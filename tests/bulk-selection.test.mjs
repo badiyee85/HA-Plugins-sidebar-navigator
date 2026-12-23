@@ -111,19 +111,21 @@ test('partitionBusy skips running sessions on local routes only', () => {
   assert.deepEqual(partitionBusy(['s1', 's2'], remote), { runnable: ['s1', 's2'], skipped: [] })
 })
 
-test('bulkMutate archive sends one request per session and prunes the selection', async () => {
+test('bulkMutate archive archives each session once and prunes the selection', async () => {
   reset()
   const route = legacy()
   const calls = []
   setRouteMockHandler((method, params) => {
-    calls.push([method, params])
+    if (method === 'session.archive') calls.push([method, params])
+    if (method === 'session.active_list') return { sessions: [] }
+    if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
     return {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2', 's3']))
 
   const outcome = await bulkMutate('archive', ['s1', 's2', 's3'], route)
 
-  assert.deepEqual(calls, ['s1', 's2', 's3'].map(id => ['session.set_hidden', { session_id: id, hidden: true }]))
+  assert.deepEqual(calls, ['s1', 's2', 's3'].map(id => ['session.archive', { session_id: `rt-${id}`, archived: true }]))
   assert.deepEqual(outcome.done, ['s1', 's2', 's3'])
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [], 'completed ids leave the selection')
   assert.equal(host.lastNotification.kind, 'success')
@@ -250,7 +252,9 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const route = legacy()
   const calls = []
   setRouteMockHandler((method, params) => {
-    calls.push([method, params.session_id])
+    if (['session.archive', 'session.delete'].includes(method)) calls.push([method, params.session_id])
+    if (method === 'session.active_list') return { sessions: [] }
+    if (method === 'session.resume') return { session_id: `rt-${params.session_id}` }
     return {}
   })
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2']))
@@ -259,7 +263,7 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const archive = find(bar, n => n.type === 'button' && n.props.title?.startsWith('Archive'))[0]
   archive.props.onClick() // fire-and-forget in the UI, so wait for the batch to settle
   await settle()
-  assert.deepEqual(calls, [['session.set_hidden', 's1'], ['session.set_hidden', 's2']])
+  assert.deepEqual(calls, [['session.archive', 'rt-s1'], ['session.archive', 'rt-s2']])
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
 
   // Delete is only reachable through the confirm dialog's onConfirm.

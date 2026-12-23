@@ -3,6 +3,7 @@
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
 ## 0.12.2 (2026-12-23)
+- Fixed: **Archive** archives. The row menu and the bulk action sent `session.set_hidden`, so the chat was in neither the recent list nor the archived list. They now send `session.archive`, and the chat is in Desktop's Archived chats. On a Hermes without `session.archive` (0.21.1 and 0.21.4, for example) an error shows and the chat stays where it is. Nothing is hidden instead.
 - Fixed: **Export** and **Rename** no longer end a chat that you open at the same time. Navigator resumes a chat that is not open, does the work and closes it again. It now reads `session.active_list` first and leaves the chat open if another client resumed it. Before, the open window got "session not found".
 
 ## 0.12.1 (2026-12-15)

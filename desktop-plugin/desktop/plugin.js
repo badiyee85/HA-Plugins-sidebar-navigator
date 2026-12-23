@@ -2312,9 +2312,18 @@ async function moveSessionToProject(sessionId, project, route) {
   }
 }
 
+// The one archive path, for the row menu and for the bulk action. `session.archive` is the flag
+// behind Desktop's Archived chats. Never fall back to `session.set_hidden`: a hidden chat is in
+// neither list. The chat is resumed first because a canonical backend needs that (see above).
+function archiveStoredSession(sessionId, route, options) {
+  return withStoredSession(route, sessionId, runtimeId =>
+    requestForRoute(route, 'session.archive', { session_id: runtimeId, archived: true }), options)
+}
+
 async function archiveSession(sessionId, route) {
   try {
-    await mutateForRoute(route, 'session.set_hidden', { session_id: sessionId, hidden: true })
+    clearRouteCatalogCache()
+    await archiveStoredSession(sessionId, route)
     invalidateRoute(route)
     host.notify({ kind: 'success', message: 'Session archived' })
   } catch (err) {
@@ -2426,7 +2435,7 @@ function partitionBusy(ids, route) {
 const BULK_ACTIONS = {
   archive: {
     verb: 'Archived',
-    build: id => ['session.set_hidden', { session_id: id, hidden: true }]
+    run: (id, route) => archiveStoredSession(id, route)
   },
   delete: {
     verb: 'Deleted',
@@ -2459,6 +2468,7 @@ async function bulkMutate(action, ids, route, options = {}) {
   clearRouteCatalogCache()
   let first = true
   const result = await runBulk(runnable, async id => {
+    if (spec.run) return spec.run(id, route)
     const [method, params] = spec.build(id, options)
     const fresh = first
     first = false
