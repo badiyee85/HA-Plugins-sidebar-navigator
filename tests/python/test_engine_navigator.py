@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sqlite3
+import shutil
 import subprocess
 import sys
 import types
@@ -169,6 +170,47 @@ def navctl(home, *args):
     env = {"HERMES_HOME": str(home), "PATH": "/usr/bin:/bin"}
     return subprocess.run([sys.executable, str(PLUGIN_DIR / "navctl.py"), *args],
                           capture_output=True, text=True, env=env, timeout=30)
+
+
+def installed_navctl(tmp_path, where, linked=False, **extra):
+    """Run navctl.py from a copy installed under `where`, as a user does from a plain terminal."""
+    user = tmp_path / "user"
+    (user / ".hermes").mkdir(parents=True)
+    profile = user / ".hermes" / "profiles" / "work"
+    profile.mkdir(parents=True)
+    for folder in (user / ".hermes", profile):
+        (folder / "config.yaml").write_text("plugins: {}\n")
+    target = user / where / "plugins" / "ha-sidebar-navigator"
+    target.parent.mkdir(parents=True)
+    if linked:
+        target.symlink_to(PLUGIN_DIR)
+    else:
+        shutil.copytree(PLUGIN_DIR, target, ignore=shutil.ignore_patterns("__pycache__"))
+    env = {"HOME": str(user), "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", **extra}
+    done = subprocess.run([sys.executable, str(target / "navctl.py"), "settings", "--agent-tool", "off"],
+                          capture_output=True, text=True, env=env, timeout=30)
+    assert done.returncode == 0, done.stderr
+    return user / ".hermes", profile
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["copy", "link"])
+def test_navctl_of_a_named_profile_changes_that_profile(tmp_path, linked):
+    default, profile = installed_navctl(tmp_path, ".hermes/profiles/work", linked=linked)
+    assert (profile / "navigator-decisions" / "config.json").is_file()
+    assert not (default / "navigator-decisions").exists(), "the default profile must stay as it is"
+
+
+def test_navctl_of_the_default_profile_changes_the_default(tmp_path):
+    default, profile = installed_navctl(tmp_path, ".hermes")
+    assert (default / "navigator-decisions" / "config.json").is_file()
+    assert not (profile / "navigator-decisions").exists()
+
+
+def test_a_set_hermes_home_still_wins(tmp_path):
+    chosen = tmp_path / "chosen"
+    default, profile = installed_navctl(tmp_path, ".hermes/profiles/work", HERMES_HOME=str(chosen))
+    assert (chosen / "navigator-decisions" / "config.json").is_file()
+    assert not (profile / "navigator-decisions").exists()
 
 
 def test_the_help_names_the_import_command_and_its_real_folder(home, import_mod):

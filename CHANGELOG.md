@@ -40,7 +40,7 @@ Dates are commit dates. Newest first. Older versions: see `git log`.
 ### Disclosure
 
 - New in this version: one tool, three hooks (`pre_llm_call`, `post_tool_call`, `post_llm_call`), REST routes under `/api/plugins/ha-sidebar-navigator/`, and the folder `navigator-decisions/` in the Hermes home for decisions, notes, the trail and the settings.
-- While the server half is on, each new chat gets a fixed text of about 2,000 characters in its system prompt. It tells the agent about Decisions and the tool. It holds no text from your chats.
+- While the server half is on, every new session on every platform (also messaging apps, scheduled jobs, subagents and workers) gets a fixed text of about 2,000 characters in its system prompt. It names the path of the plugin folder, which holds the computer user's name. It tells the agent about Decisions and the tool. It holds no text from your chats.
 - The hooks look at chat text only while question catching is on. With catching on, they read each reply, each message that you send, and tool calls with their results. They store open questions, timed-out requests and your later messages in those chats, on the machine of that agent. A message that looks like it holds a secret is not kept. This check is not complete.
 - With catching on, a short note with the questions of that chat can go to your model provider with your message. Notes go there only after a consent dialog.
 - **All agents** makes more reads: one for each machine every 60 seconds while it shows, and one more for the agent in focus. For a machine with more than 500 chats, it also reads up to 10 agents there, each at most once in 5 minutes unless you refresh.

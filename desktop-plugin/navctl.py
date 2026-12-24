@@ -248,5 +248,15 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _own_home() -> str | None:
+    """The Hermes home that this copy is installed in, else None. The path is not resolved: an install can be a link."""
+    folder = Path(__file__).absolute().parent
+    home = folder.parent.parent
+    return str(home) if folder.parent.name == "plugins" and (home / "config.yaml").is_file() else None
+
+
 if __name__ == "__main__":
+    # Without this, a copy in a named profile would change the default profile and say nothing.
+    if not os.environ.get("HERMES_HOME") and _own_home():
+        os.environ["HERMES_HOME"] = _own_home()
     sys.exit(main())

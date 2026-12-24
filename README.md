@@ -82,7 +82,7 @@ Without the server half, the chat views work, and the Decisions and Notes tabs d
 | Parked questions, timed-out requests, notes, the trail and the settings | The folder `navigator-decisions/` in the Hermes home of that agent | The tool of the agent can park questions. Your notes are there when you write them. |
 | Your later messages in a chat with an open question | The same folder | **Off.** Only while **Catch questions from chats** is on |
 
-**The agent's instructions.** While the server half is on, each new chat gets a fixed text in its system prompt. The text tells the agent about Decisions and about the tool `navigator_decision`. It has about 2,000 characters and no text from your chats. It goes to your model provider, as all instructions do. To remove it, run `navctl.py settings --agent-tool off` and restart Hermes. The agent then has no tool. If note sharing is on, a shorter text about your notes stays.
+**The agent's instructions.** While the server half is on, every new session gets a fixed text in its system prompt, on every platform: Desktop, terminal, messaging apps, scheduled jobs, subagents and workers. The text tells the agent about Decisions and about the tool `navigator_decision`. It has about 2,000 characters and no text from your chats. It does name the path of the plugin folder, which holds the user name of the computer. It goes to your model provider, as all instructions do. To remove it, run `navctl.py settings --agent-tool off` and restart Hermes. The agent then has no tool. If note sharing is on, a shorter text about your notes stays.
 
 **Question catching is off by default.**
 - While it is off, no part of Navigator reads your chat text for questions. An agent can park a question only with its own tool.
@@ -107,7 +107,7 @@ Without the server half, the chat views work, and the Decisions and Notes tabs d
 - **Clear trail:** removes the trail and the kept messages. It also deletes a damaged store file that Navigator set aside (`items.json.corrupt-*`).
 - An uninstall does not delete the folder `navigator-decisions/` or your marks. Delete the folder by hand if you do not want it.
 
-`navctl.py` is in the plugin folder: `python3 ~/.hermes/plugins/ha-sidebar-navigator/navctl.py`.
+`navctl.py` is in the plugin folder: `python3 ~/.hermes/plugins/ha-sidebar-navigator/navctl.py`. In a named profile the folder is `~/.hermes/profiles/<name>/plugins/ha-sidebar-navigator/`, and that copy changes the settings of that profile.
 
 ---
 
