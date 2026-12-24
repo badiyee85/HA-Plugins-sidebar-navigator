@@ -17,7 +17,7 @@ import {
 import { host, resetRouteMocks, setQueryMock } from './sdk-stub.mjs'
 
 const legacy = profile => ({ connectionId: '__legacy_active__', mode: 'legacy', profile, targetProfile: profile })
-const remote = profile => ({ connectionId: 'brain', mode: 'remote', profile, targetProfile: profile })
+const remote = profile => ({ connectionId: 'server', mode: 'remote', profile, targetProfile: profile })
 const ids = rows => rows.map(row => row.id)
 
 function walk(node, visit) {
@@ -96,10 +96,10 @@ const row = (id, profile, last_active, extra = {}) => ({
 })
 
 test('All agents: one read per machine, merged newest first, no gateway dialled', async () => {
-  const routes = [legacy('default'), legacy('tabby'), remote('default'), remote('quill')]
+  const routes = [legacy('default'), legacy('writer'), remote('default'), remote('editor')]
   const h = persistedHost({
-    __legacy_active__: { sessions: [row('l1', 'default', 300), row('l2', 'tabby', 100)] },
-    brain: { sessions: [row('b1', 'quill', 400), row('b2', 'default', 200)] }
+    __legacy_active__: { sessions: [row('l1', 'default', 300), row('l2', 'writer', 100)] },
+    server: { sessions: [row('b1', 'editor', 400), row('b2', 'default', 200)] }
   })
   const result = await fetchAllRecent(routes, h)
   assert.deepEqual(result.rows.map(r => r.session.id), ['b1', 'l1', 'b2', 'l2'])
@@ -109,9 +109,9 @@ test('All agents: one read per machine, merged newest first, no gateway dialled'
     { profile: 'all', limit: ALL_RECENT_LIMIT }
   ])
   assert.equal(h.calls[0].route, null, 'the legacy active route is read with null')
-  assert.equal(h.calls[1].route.connectionId, 'brain')
-  const quill = result.rows.find(r => r.session.id === 'b1')
-  assert.deepEqual([quill.route.connectionId, quill.route.profile], ['brain', 'quill'], 'each row carries its own agent route')
+  assert.equal(h.calls[1].route.connectionId, 'server')
+  const editor = result.rows.find(r => r.session.id === 'b1')
+  assert.deepEqual([editor.route.connectionId, editor.route.profile], ['server', 'editor'], 'each row carries its own agent route')
 })
 
 test('All agents: archived, empty, worker and cron chats stay out; duplicates collapse', async () => {
@@ -142,10 +142,10 @@ test('All agents: a chat from an agent outside the catalogue is counted, not sho
 
 test('All agents: one machine failing does not hide the others, and says which failed', async () => {
   const routes = [legacy('default'), remote('default')]
-  const h = persistedHost({ __legacy_active__: { sessions: [row('l1', 'default', 5)] }, brain: new Error('offline') })
+  const h = persistedHost({ __legacy_active__: { sessions: [row('l1', 'default', 5)] }, server: new Error('offline') })
   const result = await fetchAllRecent(routes, h)
   assert.deepEqual(result.rows.map(r => r.session.id), ['l1'])
-  assert.deepEqual(result.errors, [{ connectionId: 'brain', message: 'offline' }])
+  assert.deepEqual(result.errors, [{ connectionId: 'server', message: 'offline' }])
 })
 
 test('All agents: every machine failing is an error, not an empty list', async () => {
@@ -170,46 +170,46 @@ test('All agents: a Desktop without listPersistedSessions says so plainly', asyn
 // came from another gateway carry `connection_id`; the primary's own rows may carry none.
 // Two machines that both run a `default` agent therefore each return the other's chats.
 const local = profile => ({ connectionId: 'local', mode: 'local', profile, targetProfile: profile })
-const brainRoute = profile => ({ connectionId: 'brain', mode: 'remote', profile, targetProfile: profile })
+const serverRoute = profile => ({ connectionId: 'server', mode: 'remote', profile, targetProfile: profile })
 
 test('All agents: a union read returns every machine\'s chats; each chat shows once, under its own machine', async () => {
-  const routes = [local('default'), brainRoute('default'), brainRoute('clover')]
-  const ownBrainRows = [row('b-default', 'default', 400), row('b-clover', 'clover', 300)]
+  const routes = [local('default'), serverRoute('default'), serverRoute('planner')]
+  const ownServerRows = [row('b-default', 'default', 400), row('b-planner', 'planner', 300)]
   const macRow = row('mac-chat', 'default', 100, { connection_id: 'local' })
   const h = persistedHost({
-    // Read addressed to "This device": the brain's chats come back tagged with the brain.
-    local: { sessions: [...ownBrainRows.map(r => ({ ...r, connection_id: 'brain' })), macRow] },
-    // Read addressed to the brain: its own chats come back untagged.
-    brain: { sessions: [...ownBrainRows, macRow] }
+    // Read addressed to "This device": the server's chats come back tagged with the server.
+    local: { sessions: [...ownServerRows.map(r => ({ ...r, connection_id: 'server' })), macRow] },
+    // Read addressed to the server: its own chats come back untagged.
+    server: { sessions: [...ownServerRows, macRow] }
   })
   const result = await fetchAllRecent(routes, h)
-  assert.deepEqual(result.rows.map(r => r.session.id), ['b-default', 'b-clover', 'mac-chat'], 'one row per chat')
+  assert.deepEqual(result.rows.map(r => r.session.id), ['b-default', 'b-planner', 'mac-chat'], 'one row per chat')
   const owner = Object.fromEntries(result.rows.map(r => [r.session.id, `${r.route.connectionId}/${r.route.profile}`]))
-  assert.deepEqual(owner, { 'b-default': 'brain/default', 'b-clover': 'brain/clover', 'mac-chat': 'local/default' })
+  assert.deepEqual(owner, { 'b-default': 'server/default', 'b-planner': 'server/planner', 'mac-chat': 'local/default' })
   assert.equal(result.unroutable, 0, 'a chat read through the wrong machine is not "unreachable"')
 })
 
 test('All agents: a chat from an agent outside the catalogue is counted once per chat, however many reads return it', async () => {
-  const routes = [local('default'), brainRoute('default')]
-  const ghost = row('ghost', 'retired', 50, { connection_id: 'brain' })
+  const routes = [local('default'), serverRoute('default')]
+  const ghost = row('ghost', 'retired', 50, { connection_id: 'server' })
   const h = persistedHost({
-    local: { sessions: [row('a', 'default', 90, { connection_id: 'brain' }), ghost] },
-    brain: { sessions: [row('a', 'default', 90), { ...ghost, connection_id: undefined }] }
+    local: { sessions: [row('a', 'default', 90, { connection_id: 'server' }), ghost] },
+    server: { sessions: [row('a', 'default', 90), { ...ghost, connection_id: undefined }] }
   })
   const result = await fetchAllRecent(routes, h)
-  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['brain:a'])
+  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['server:a'])
   assert.equal(result.unroutable, 1)
 })
 
 test('All agents: a union read that lists only the other machine\'s chats still shows them when the owner\'s own read failed', async () => {
-  const routes = [local('default'), brainRoute('default')]
+  const routes = [local('default'), serverRoute('default')]
   const h = persistedHost({
-    local: { sessions: [row('b1', 'default', 70, { connection_id: 'brain' })] },
-    brain: new Error('offline')
+    local: { sessions: [row('b1', 'default', 70, { connection_id: 'server' })] },
+    server: new Error('offline')
   })
   const result = await fetchAllRecent(routes, h)
-  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['brain:b1'])
-  assert.deepEqual(result.errors, [{ connectionId: 'brain', message: 'offline' }])
+  assert.deepEqual(result.rows.map(r => `${r.route.connectionId}:${r.session.id}`), ['server:b1'])
+  assert.deepEqual(result.errors, [{ connectionId: 'server', message: 'offline' }])
 })
 
 test('All agents: a legacy catalogue keeps rows on the route that was read', async () => {
@@ -222,18 +222,18 @@ test('All agents: a legacy catalogue keeps rows on the route that was read', asy
 
 test('recentSources keeps one source per machine', () => {
   const sources = recentSources([legacy('a'), legacy('b'), remote('a'), remote('b')])
-  assert.deepEqual(sources.map(s => s.connectionId), ['__legacy_active__', 'brain'])
+  assert.deepEqual(sources.map(s => s.connectionId), ['__legacy_active__', 'server'])
 })
 
 test('the All agents list renders each chat with its own agent route and the newest first', () => {
   resetRouteMocks()
   const routeA = legacy('default')
-  const routeB = remote('quill')
+  const routeB = remote('editor')
   setQueryMock(() => ({
     status: 'success',
     data: {
       rows: [
-        { session: row('newest', 'quill', 900), route: routeB },
+        { session: row('newest', 'editor', 900), route: routeB },
         { session: row('older', 'default', 100), route: routeA }
       ],
       errors: [],
@@ -244,7 +244,7 @@ test('the All agents list renders each chat with its own agent route and the new
   try {
     const shown = sessionRowsOf(AllRecentBrowser({ routes: [routeA, routeB] }))
     assert.deepEqual(shown.map(p => p.session.id), ['newest', 'older'])
-    assert.deepEqual(shown.map(p => p.route.profile), ['quill', 'default'])
+    assert.deepEqual(shown.map(p => p.route.profile), ['editor', 'default'])
   } finally {
     setQueryMock(null)
   }

@@ -1,0 +1,8 @@
+{
+  "name": "ha-sidebar-navigator",
+  "label": "Sidebar Navigator",
+  "version": "3.0.0",
+  "description": "Decisions, notes and recent chats for Sidebar Navigator",
+  "api": "plugin_api.py",
+  "tab": { "hidden": true }
+}

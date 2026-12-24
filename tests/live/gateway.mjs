@@ -45,15 +45,15 @@ let cachedPython
 const getPython = () => (cachedPython === undefined ? (cachedPython = findPython()) : cachedPython)
 
 // Runs a script from tests/live/ with the Hermes checkout importable and a throwaway home.
-export function runLivePython(script, args = []) {
+export function runLivePython(script, args = [], timeout = 120000) {
   const home = mkdtempSync(path.join(process.env.TMPDIR || tmpdir(), 'ha-nav-py-'))
   try {
     const run = spawnSync(getPython(), [path.join(HERE, script), ...args], {
       env: { ...process.env, HERMES_HOME: home, HERMES_AGENT_DIR: AGENT_DIR, HERMES_DISABLE_LAZY_INSTALLS: '1' },
       encoding: 'utf8',
-      timeout: 120000
+      timeout
     })
-    if (run.status !== 0) throw new Error(`${script} failed (${run.status}): ${run.stderr.slice(-800)}`)
+    if (run.status !== 0) throw new Error(`${script} failed (${run.status}): ${run.stdout.slice(-1500)} ${run.stderr.slice(-800)}`)
     return run.stdout
   } finally {
     rmSync(home, { recursive: true, force: true })

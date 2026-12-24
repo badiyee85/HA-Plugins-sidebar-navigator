@@ -29,7 +29,7 @@ export const menuItem = (session, route, label) =>
 export function fakeGateway({ live = {}, refuse = {}, during = {} } = {}) {
   let clock = 100
   const runtimes = new Map()
-  const state = { calls: [], archived: [], hidden: [], runtimes }
+  const state = { calls: [], archived: [], hidden: [], deleted: [], runtimes }
   const start = (key, status = 'idle') => {
     clock += 1
     runtimes.set(`rt-${key}`, { id: `rt-${key}`, session_key: key, status, started_at: clock, last_active: clock })
@@ -55,6 +55,11 @@ export function fakeGateway({ live = {}, refuse = {}, during = {} } = {}) {
     if (method === 'session.close') return { closed: runtimes.delete(params.session_id) }
     if (method === 'session.archive') state.archived.push(runtimes.get(params.session_id)?.session_key ?? params.session_id)
     if (method === 'session.set_hidden') state.hidden.push(params.session_id)
+    if (method === 'session.delete') {
+      // As tui_gateway/methods_session.py: any open chat is refused, idle or not.
+      if (runtimes.has(`rt-${params.session_id}`)) throw new Error('cannot delete an active session')
+      state.deleted.push(params.session_id)
+    }
     if (method === 'session.history') return { messages: [{ role: 'user', text: 'dummy' }] }
     return {}
   })

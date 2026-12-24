@@ -1,7 +1,18 @@
 name: ha-sidebar-navigator
-version: "0.12.2"
-description: "One list of the newest chats from every agent, live activity summary (active agents, turns, subagents, hot prompt caches) and status icons, plus session tags, saved views, bulk actions and a Timeline for the Hermes Desktop sidebar."
+version: "3.0.0"
+description: "One list of the newest chats from every agent, live activity summary (active agents, turns, subagents, hot prompt caches) and status icons, Projects, Timeline, tags, saved views and bulk actions, plus Decisions (what waits on you) and Notes for the Hermes Desktop sidebar."
 author: "badiyee85"
 homepage: "https://github.com/badiyee85/HA-Plugins-sidebar-navigator"
-provides_tools: []
+# One folder, two halves: desktop/plugin.js is the sidebar, __init__.py with dashboard/ is the server half
+# (decision engine, notes, and the recent-chats route).
+provides_tools:
+  - navigator_decision
+provides_hooks:
+  - pre_llm_call
+  - post_tool_call
+  - post_llm_call
 requires_env: []
+# The same floor as in the plugin catalogue entry.
+requires_hermes: ">=0.21.1"
+# A new tool name (no override of a built-in) and plain hooks: no capability to consent to.
+capabilities: []

@@ -66,7 +66,8 @@ test('register() adopts ctx.storage as the only persistence for tags', () => {
     assert.deepEqual(getSessionTags('s1', route), ['bug'])
     assert.deepEqual(getAllRouteTags(route), ['bug'])
     assert.ok(storage.backing.size === 1, 'tags landed in ctx.storage')
-    // The only sanctioned page-storage access is the one-time legacy-tags lookup.
+    // The only sanctioned page-storage access after the start: the one-time legacy-tags lookup, read-only.
+    // (The carry-over from the preview build reads page storage once, in register(): tests/carry-over.test.mjs.)
     assert.deepEqual([...new Set(touched)], ['localStorage.getItem'], 'no writes, no hermesDesktop, no synthetic events')
     assert.equal(touched.length, 1, 'the legacy lookup runs once per route, not on every read')
   } finally {

@@ -31,14 +31,14 @@ import plugin, {
 import { host, resetRouteMocks, setQueryMock, setRouteMockHandler } from './sdk-stub.mjs'
 import { hookSequence, storeReadsWithoutStore } from './hook-counter.mjs'
 
-const WINDOW_CONN = 'conn-brain'
+const WINDOW_CONN = 'conn-server'
 const OTHER_CONN = 'conn-other'
 
 const routes = {
   legacy: { connectionId: '__legacy_active__', mode: 'legacy', profile: 'default', targetProfile: 'default' },
   local: { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
   remoteDefault: { connectionId: WINDOW_CONN, mode: 'remote', profile: 'default', targetProfile: 'default' },
-  remoteTabby: { connectionId: WINDOW_CONN, mode: 'remote', profile: 'tabby', targetProfile: 'tabby' },
+  remoteWriter: { connectionId: WINDOW_CONN, mode: 'remote', profile: 'writer', targetProfile: 'writer' },
   otherDefault: { connectionId: OTHER_CONN, mode: 'remote', profile: 'default', targetProfile: 'default' }
 }
 
@@ -334,7 +334,8 @@ test('register() subscribes the warmth reader to the usage events through ctx.on
     register: () => {},
     onEvent: (type, listener) => { subscribed.push({ type, listener }); return () => {} }
   })
-  assert.deepEqual(subscribed.map(s => s.type).sort(), ['message.complete', 'session.usage'], 'the two frames that carry the deadline')
+  assert.deepEqual(subscribed.map(s => s.type).sort(), ['message.complete', 'message.complete', 'message.start', 'plugin.ha-pad.changed', 'plugin.ha-sidebar-navigator.decisions-changed', 'session.usage'],
+    'the two frames that carry the deadline, the two turn frames that refresh All agents (preview.10), plus Pad’s change event for Decisions (preview.3) and the own engine’s (preview.5)')
   assert.deepEqual([...CACHE_WARM_EVENT_TYPES].sort(), ['message.complete', 'session.usage'])
 
   // The registered listener is the one that fills the record.
@@ -389,7 +390,7 @@ test('liveStatusForRow matches only the polled route — never bleeds across age
     routes.remoteDefault
   )
   assert.equal(liveStatusForRow(snap, routes.remoteDefault, 'shared-id')?.waiting, true)
-  assert.equal(liveStatusForRow(snap, routes.remoteTabby, 'shared-id'), null, 'another agent on the same machine must not inherit status')
+  assert.equal(liveStatusForRow(snap, routes.remoteWriter, 'shared-id'), null, 'another agent on the same machine must not inherit status')
   assert.equal(liveStatusForRow(snap, routes.otherDefault, 'shared-id'), null, 'same agent name on another machine must not inherit status')
   assert.equal(liveStatusForRow(snap, routes.remoteDefault, 'other-id'), null)
   assert.equal(liveStatusForRow(null, routes.remoteDefault, 'shared-id'), null)
@@ -555,13 +556,13 @@ test('AllRecentBrowser, SessionBrowser, ProjectCard and NavigatorShell wire live
     routes.remoteDefault
   )
 
-  // AllRecentBrowser: same session id on tabby must NOT receive default's liveStatus
+  // AllRecentBrowser: same session id on writer must NOT receive default's liveStatus
   setQueryMock(() => ({
     status: 'success',
     data: {
       rows: [
         { session: { id: 's-active', title: 'Default chat', last_active: 200, message_count: 2 }, route: routes.remoteDefault },
-        { session: { id: 's-active', title: 'Tabby chat', last_active: 100, message_count: 2 }, route: routes.remoteTabby }
+        { session: { id: 's-active', title: 'Writer chat', last_active: 100, message_count: 2 }, route: routes.remoteWriter }
       ],
       errors: [],
       capped: [],
@@ -569,13 +570,13 @@ test('AllRecentBrowser, SessionBrowser, ProjectCard and NavigatorShell wire live
     }
   }))
   const allRows = collect(
-    AllRecentBrowser({ routes: [routes.remoteDefault, routes.remoteTabby], liveActivity: snap }),
+    AllRecentBrowser({ routes: [routes.remoteDefault, routes.remoteWriter], liveActivity: snap }),
     n => n.type === SessionRow
   )
   assert.equal(allRows.length, 2)
   assert.equal(allRows[0].props.liveStatus?.waiting, true)
   assert.equal(allRows[0].props.liveStatus?.subagents, 2)
-  assert.equal(allRows[1].props.liveStatus, null, 'tabby row must not get default liveStatus')
+  assert.equal(allRows[1].props.liveStatus, null, 'writer row must not get default liveStatus')
 
   // SessionBrowser passes liveStatus when viewing the polled route
   setQueryMock(opts => opts.queryKey.includes('sessions')

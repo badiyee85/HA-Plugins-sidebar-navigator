@@ -31,7 +31,18 @@ test('every commit that origin/main does not have follows the rule', t => {
     t.skip('no origin/main ref in this checkout')
     return
   }
-  const failures = commitsInRange(range).flatMap(commit =>
+  // Commits from before the rule existed do not hold its file. They are published history of the
+  // public line, and a merge brings them into the range.
+  const underRule = sha => {
+    try {
+      execFileSync('git', ['cat-file', '-e', `${sha}:.githooks/check-docs.mjs`], { stdio: 'ignore' })
+      return true
+    } catch {
+      return false
+    }
+  }
+  const commits = commitsInRange(range).filter(commit => underRule(commit.sha))
+  const failures = commits.flatMap(commit =>
     checkDocs(commit.files).map(problem => `${commit.sha.slice(0, 7)} ${commit.subject}: ${problem}`)
   )
   assert.deepEqual(failures, [])

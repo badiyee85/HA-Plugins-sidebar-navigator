@@ -87,6 +87,28 @@ def stored_row(spec):
 SPECIAL = {"__running__": set_running, "__lists__": lists, "__row__": stored_row}
 
 
+def flags(session_id):
+    """The two stored flags of one chat, read from the throwaway database."""
+    row = SessionDB().get_session(session_id) or {}
+    return {"archived": bool(row.get("archived")), "hidden": bool(row.get("hidden"))}
+
+
+def recent_rows():
+    """Rows from the REAL recent-list handler (`archived=exclude`), limited to the throwaway home."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hermes_cli.web_routers import profiles as web
+
+    web._profile_targets = lambda label: [("default", Path(home))]
+    response = web.get_profiles_sessions(
+        SimpleNamespace(headers={}, query_params={}, scope={}), limit=500, offset=0, min_messages=0, archived="exclude",
+        order="recent", profile="all", source=None, sources=None, exclude_sources=None, full=False,
+        search=None, active_before=None, max_messages=None, exclude_pinned=False)
+    payload = json.loads(response.body) if hasattr(response, "body") else response
+    return payload["sessions"]
+
+
 def main():
     for line in sys.stdin:
         line = line.strip()
@@ -100,6 +122,19 @@ def main():
                 response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": SPECIAL[req["method"]](req.get("params", {}))}
             elif req["method"] == "__portal_calls__":
                 response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": dict(PORTAL_CALLS)}
+            elif req["method"] == "__flags__":
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": flags(req["params"]["id"])}
+            elif req["method"] == "__ended__":
+                row = SessionDB().get_session(req["params"]["id"]) or {}
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"at": row.get("ended_at"), "reason": row.get("end_reason")}}
+            elif req["method"] == "__recent__":
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"rows": recent_rows()}}
+            elif req["method"] == "__set_running__":
+                # Mark a live runtime as mid-turn, as the gateway does while a turn runs, so
+                # `session.active_list` reports it `working` (no model call is made).
+                with server._sessions_lock:
+                    server._sessions[req["params"]["session_id"]]["running"] = bool(req["params"].get("running", True))
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"ok": True}}
             else:
                 response = server.handle_request(
                     {"jsonrpc": "2.0", "id": str(req["id"]), "method": req["method"], "params": req.get("params", {})}

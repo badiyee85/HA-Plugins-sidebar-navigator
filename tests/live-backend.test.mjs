@@ -16,10 +16,12 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { after, before } from 'node:test'
 import plugin, {
-  SessionRow,
-  bulkMutate,
-  bulkTag,
   addToSelection,
+  archiveSession,
+  bulkMutate,
+  keepRecentRow,
+  selectionAtom,
+  selectionFor,
   recordCacheWarmth,
   resetCacheWarmth,
   branchSession,
@@ -27,28 +29,37 @@ import plugin, {
   fetchLiveActivity,
   fetchProjectList,
   fetchAllRecent,
+  ALL_RECENT_LIMIT,
   fetchSessionMessages,
   liveStatusForRow,
   orderByRecency,
-  readSessionTagsMap,
   renameSession,
   requestForRoute,
   resetSessionListWire,
   sessionListQuery,
-  selectionAtom,
-  selectionFor,
+  withStoredSession,
+  SessionRow,
+  getAllRouteTags,
+  getSessionColorOverride,
+  getSessionTags,
+  isSessionPinned,
   setPluginStorage,
-  withStoredSession
+  setSessionColorOverride,
+  setSessionTags,
+  toggleSessionPin,
+  toggleSessionUnread,
+  bulkTag,
+  readSessionTagsMap
 } from '../desktop-plugin/desktop/plugin.js'
 import { host, resetRouteMocks, setRouteMockHandler } from './sdk-stub.mjs'
 import { loadDesktopModule } from './live/desktop-module.mjs'
+import { renderWith } from './react-stub.mjs'
 import { liveBackendAvailable, runLivePython, startGateway } from './live/gateway.mjs'
 import { canonicalBackend } from './session-list-backends.mjs'
 
 const route = { connectionId: '__legacy_active__', mode: 'legacy', profile: 'default', targetProfile: 'default' }
 const available = liveBackendAvailable()
 const skip = available ? false : 'no Hermes checkout with a working Python found (set HERMES_AGENT_DIR / HERMES_AGENT_PYTHON)'
-const EMPTY = { active: false, routeKey: '', ids: [] }
 
 let gw
 before(async () => {
@@ -70,7 +81,6 @@ async function seed(count = 1, extra = {}) {
 
 function useBackend() {
   resetRouteMocks()
-  selectionAtom.set(EMPTY)
   setRouteMockHandler((method, params) => gw.call(method, params))
 }
 
@@ -145,10 +155,17 @@ test('branch creates a real stored copy with the same transcript and opens it', 
   await gw.call('session.close', { session_id: copied.session_id })
 })
 
-test('bulk archive moves the sessions from the recent list to the archived list and prunes the selection', { skip }, async () => {
+// Bulk Archive runs the row menu's archive path, so the chats are archived, not hidden.
+const EMPTY = { active: false, routeKey: '', ids: [] }
+const flags = id => gw.call('__flags__', { id })
+const recentIds = async () => (await gw.call('__recent__', {})).rows.filter(keepRecentRow).map(row => row.id)
+
+test('bulk archive archives (not hides) the sessions in the real store, leaves no runtime, prunes the selection', { skip }, async () => {
   useBackend()
   const ids = await seed(3)
   selectionAtom.set(addToSelection(EMPTY, route, ids))
+  const sent = []
+  setRouteMockHandler((method, params) => { sent.push(method); return gw.call(method, params) })
 
   const outcome = await bulkMutate('archive', ids, route)
 
@@ -156,12 +173,18 @@ test('bulk archive moves the sessions from the recent list to the archived list 
   assert.deepEqual(outcome.failed, [])
   const visible = (await listed()).map(s => s.id)
   const { recent, archived } = await lists()
+  const shown = await recentIds()
   for (const id of ids) {
+    assert.deepEqual(await flags(id), { archived: true, hidden: false }, `${id} is archived in Hermes`)
     assert.equal(visible.includes(id), false, `${id} is gone from the default list`)
     assert.deepEqual([recent.includes(id), archived.includes(id)], [false, true], `${id} is in Archived chats`)
+    assert.equal(shown.includes(id), false, `${id} left the recent list`)
+    assert.deepEqual(await gw.call('__ended__', { id }), { at: null, reason: null }, `${id} is not marked ended`)
   }
   assert.deepEqual((await liveKeys()).filter(key => ids.includes(key)), [], 'no runtime is left behind')
+  assert.ok(!sent.includes('session.set_hidden'), 'no hide call')
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
+  selectionAtom.set(EMPTY)
 })
 
 // `hermes sessions prune` selects ended chats, so an Archive that ends a chat makes it a candidate.
@@ -191,7 +214,8 @@ test('Archive does not mark a chat ended; Export and Rename of a chat that is no
 test("the row menu's Archive puts the chat in the archived list, and Hermes can bring it back", { skip }, async () => {
   useBackend()
   const [id, open] = await seed(2)
-  const runtime = (await gw.call('session.resume', { session_id: open })).session_id
+  // Lazy: a chat whose agent is still being built is `starting`, and the row Archive refuses it (next test).
+  const runtime = (await gw.call('session.resume', { session_id: open, lazy: true })).session_id
   for (const chat of [id, open]) {
     const items = SessionRow({ session: { id: chat, title: chat }, focused: false, allProjects: [], route })
       .props.children[0].props.children[1].props.children
@@ -209,6 +233,20 @@ test("the row menu's Archive puts the chat in the archived list, and Hermes can 
 
   await gw.call('session.archive', { session_id: id, archived: false })
   assert.ok((await lists()).recent.includes(id), 'un-archive returns it')
+})
+
+test('the row Archive leaves a chat at work alone, says so, and archives it when the turn ends', { skip }, async () => {
+  useBackend()
+  const [id] = await seed()
+  const runtime = (await gw.call('session.resume', { session_id: id, lazy: true })).session_id
+  await setRunning(runtime, true)
+  await archiveSession(id, route)
+  assert.deepEqual([host.lastNotification?.kind, /still at work/.test(host.lastNotification?.message)], ['warning', true])
+  assert.equal((await storedRow(id)).archived, false)
+  await setRunning(runtime, false)
+  await archiveSession(id, route)
+  assert.equal((await storedRow(id)).archived, true)
+  await gw.call('session.close', { session_id: runtime })
 })
 
 test('bulk move, archive and delete leave a chat with a turn in flight alone', { skip }, async () => {
@@ -362,24 +400,38 @@ test('the install commands in the README are accepted by Hermes and name this pl
   assert.deepEqual([github.subdir, github.is_plugin], ['desktop-plugin', true])
 })
 
-test('bulk delete removes stored sessions; one the user has open is refused and stays selected', { skip }, async () => {
+test('bulk delete removes stored sessions, also one that is open but idle; one at work stays, and stays selected', { skip }, async () => {
   useBackend()
-  const [gone, held] = await seed(2)
-  // Lazy: an open chat whose agent is still being built is `starting`, and the plugin skips that one itself.
+  const [gone, idle, held] = await seed(3)
+  // Lazy: an open chat whose agent is still being built is `starting`, and that counts as at work.
+  await gw.call('session.resume', { session_id: idle, lazy: true })
   const runtime = (await gw.call('session.resume', { session_id: held, lazy: true })).session_id
-  selectionAtom.set(addToSelection(EMPTY, route, [gone, held]))
+  await setRunning(runtime, true)
+  await assert.rejects(() => gw.call('session.delete', { session_id: idle }), /active session/i, 'control: the backend refuses an open chat')
+  selectionAtom.set(addToSelection(EMPTY, route, [gone, idle, held]))
+  try {
+    const outcome = await bulkMutate('delete', [gone, idle, held], route)
 
-  const outcome = await bulkMutate('delete', [gone, held], route)
+    assert.deepEqual([outcome.done, outcome.failed, outcome.skipped], [[gone, idle], [], [held]])
+    const ids = (await listed()).map(s => s.id)
+    assert.deepEqual([gone, idle, held].filter(id => ids.includes(id)), [held])
+    assert.deepEqual((await liveKeys()).filter(key => [idle, held].includes(key)), [held], 'the chat at work keeps its runtime')
+    assert.deepEqual(selectionFor(selectionAtom.get(), route), [held], 'it stays selected for a retry')
+  } finally {
+    await setRunning(runtime, false)
+    await gw.call('session.close', { session_id: runtime })
+    selectionAtom.set(EMPTY)
+  }
+})
 
-  assert.deepEqual(outcome.done, [gone])
-  assert.equal(outcome.failed.length, 1)
-  assert.equal(outcome.failed[0].id, held)
-  assert.match(String(outcome.failed[0].error.message), /active session/i, "the backend's own reason is reported")
-  const ids = (await listed()).map(s => s.id)
-  assert.equal(ids.includes(gone), false)
-  assert.equal(ids.includes(held), true)
-  assert.deepEqual(selectionFor(selectionAtom.get(), route), [held], 'the refused one stays selected for retry')
-  await gw.call('session.close', { session_id: runtime })
+test('row Delete of a chat that is open but idle deletes it (real gateway)', { skip }, async () => {
+  useBackend()
+  const [id] = await seed()
+  await gw.call('session.resume', { session_id: id, lazy: true })
+  await rowDeleteConfirm({ id, title: `Title ${id}`, message_count: 4 }).props.onConfirm()
+  assert.equal(host.lastNotificationError, undefined)
+  assert.equal((await listed()).some(s => s.id === id), false)
+  assert.equal((await liveKeys()).includes(id), false)
 })
 
 test('bulk move changes the working directory of every selected session', { skip }, async () => {
@@ -547,12 +599,40 @@ test('All agents reads the real /api/profiles/sessions rows and puts the chat re
     request: async () => { throw new Error('no gateway dial') },
     requestProfile: async () => { throw new Error('no gateway dial') }
   }
-  const result = await fetchAllRecent([legacy('default'), legacy('tabby')], h)
+  const result = await fetchAllRecent([legacy('default'), legacy('writer')], h)
   assert.equal(calls.length, 1, 'one read for both agents')
-  assert.deepEqual(result.rows.map(r => r.session.id), ['default-old', 'tabby-chat', 'default-new'])
-  assert.deepEqual(result.rows.map(r => r.route.profile), ['default', 'tabby', 'default'])
+  assert.deepEqual(result.rows.map(r => r.session.id), ['default-old', 'writer-chat', 'default-new'])
+  assert.deepEqual(result.rows.map(r => r.route.profile), ['default', 'writer', 'default'])
+  assert.deepEqual(result.rows.map(r => r.session.pinned), [true, true, false], 'real /api/profiles/sessions carries boolean pinned across profiles')
   // The host asks order=created: the handler's own order is not the recency order.
-  assert.deepEqual(report.sessions.map(r => r.id), ['tabby-chat', 'default-new', 'default-old'])
+  assert.deepEqual(report.sessions.map(r => r.id), ['writer-chat', 'default-new', 'default-old'])
+})
+
+test('the server half answers for the agent that the path names, and for no other one (real web app)', { skip }, async () => {
+  const path = name => `/sessions/recent?limit=${ALL_RECENT_LIMIT}${name}`
+  const output = runLivePython('recent_profile_contract.py', [JSON.stringify(['', '&profile=work', '&profile=bare', '&profile=nobody'].map(path))])
+  const report = JSON.parse(output.trim().split('\n').at(-1))
+  assert.deepEqual(report[path('')], { status: 200, chats: [['default', 'own-chat']] })
+  assert.deepEqual(report[path('&profile=work')], { status: 200, chats: [['work', 'old-work-chat']] })
+  // Navigator is not switched on there, or there is no such agent: a 404 for that agent only.
+  assert.equal(report[path('&profile=bare')].status, 404)
+  assert.equal(report[path('&profile=nobody')].status, 404)
+})
+
+test('ask, reply, settle in real agent turns: the trail shows the stored words of the user (real agent, stand-in model)', { skip }, () => {
+  for (const isolation of ['in_process', 'host']) {
+    const output = runLivePython('trail_answers_trace.py', [isolation])
+    assert.match(output, /PASS the trail shows the words of the stored user message/, isolation)
+    assert.match(output, /^10\/10 passed$/m, isolation)
+  }
+})
+
+test('the trail keeps words only of a turn that Desktop sent (real gateway process, real clients)', { skip }, () => {
+  for (const isolation of ['in_process', 'host']) {
+    const output = runLivePython('trail_gateway_trace.py', [isolation], 300000)
+    assert.match(output, /PASS Desktop names itself, and the words that the user typed there are kept/, isolation)
+    assert.match(output, /^15\/15 passed$/m, isolation)
+  }
 })
 
 test('live activity polls the real session.active_list and subagent.roster handlers cleanly', { skip }, async () => {
@@ -643,7 +723,7 @@ test("the Desktop's own event bus delivers usage frames to the reader that regis
   assert.equal((await fetchLiveActivity(route, host, 1_005_000)).byStoredId['stored-bus'].hotCache, false, 'disposed on unload: nothing is heard afterwards')
 })
 
-// Teknium's review of v0.12.0: `session.usage` also refreshes the Nous account (one portal request per
+// The maintainer review of v0.12.0: `session.usage` also refreshes the Nous account (one portal request per
 // call), so polling it for up to 20 sessions every 10 s cost a signed-in user up to 120 requests a minute.
 // The harness counts those refreshes, so this proves the cost at the source, not just the calls we send.
 test('the live activity poll makes no Nous account request, however many sessions are live', { skip }, async () => {
@@ -664,5 +744,160 @@ test('the live activity poll makes no Nous account request, however many session
     assert.equal(await gw.portalCalls(), before + 1, 'control: one session.usage call is one portal request')
   } finally {
     for (const runtime of runtimes) await gw.call('session.close', { session_id: runtime })
+  }
+})
+
+// preview.8 (B2): row Delete, through the row menu and its confirmation, as the user does it.
+function rowDeleteConfirm(session) {
+  const slots = []
+  const find = (tree, pick) => {
+    const out = []
+    const walk = node => {
+      if (node == null || typeof node !== 'object') return
+      if (Array.isArray(node)) return node.forEach(walk)
+      out.push(node)
+      walk(node.props?.children)
+    }
+    walk(tree)
+    return out.find(pick)
+  }
+  const first = renderWith(slots, () => SessionRow({ session, route }))
+  const item = find(first, n => n.type === 'ContextMenuItem' && n.props?.variant === 'destructive')
+  item.props.onSelect()
+  const second = renderWith(slots, () => SessionRow({ session, route }))
+  return find(second, n => n.type === 'ConfirmDialog')
+}
+
+test('row Delete of a ticked chat deletes it and drops it from the bulk selection (real gateway)', { skip }, async () => {
+  useBackend()
+  const [gone, kept] = await seed(2)
+  selectionAtom.set(addToSelection(EMPTY, route, [gone, kept]))
+  try {
+    const confirm = rowDeleteConfirm({ id: gone, title: `Title ${gone}`, message_count: 4 })
+    assert.ok(confirm, 'Delete asks first')
+    await confirm.props.onConfirm()
+    assert.equal((await listed()).some(s => s.id === gone), false, 'control: the chat is gone from the real store')
+    assert.deepEqual(selectionFor(selectionAtom.get(), route), [kept], 'only the deleted chat left the selection')
+  } finally {
+    selectionAtom.set(EMPTY)
+  }
+})
+
+test('a refused row Delete (the chat is at work) keeps it ticked, stored and running (real gateway)', { skip }, async () => {
+  useBackend()
+  const [held] = await seed(1)
+  const runtime = (await gw.call('session.resume', { session_id: held, lazy: true })).session_id
+  await setRunning(runtime, true)
+  selectionAtom.set(addToSelection(EMPTY, route, [held]))
+  try {
+    await rowDeleteConfirm({ id: held, title: `Title ${held}`, message_count: 4 }).props.onConfirm()
+    assert.equal((await listed()).some(s => s.id === held), true, 'the chat is still stored')
+    assert.ok((await liveKeys()).includes(held), 'and still open')
+    assert.match(host.lastNotification.message, /still at work/)
+    assert.deepEqual(selectionFor(selectionAtom.get(), route), [held])
+  } finally {
+    selectionAtom.set(EMPTY)
+    await setRunning(runtime, false)
+    await gw.call('session.close', { session_id: runtime })
+  }
+})
+
+// preview.8 (B12): Delete also removes Navigator's own marks of that chat (tags, pin, colour,
+// unread) on that route. A refused delete keeps them, and so does another chat.
+async function markChat(id) {
+  setSessionTags(id, ['gone-tag'], route)
+  setSessionColorOverride(id, '#3366ff', route)
+  await toggleSessionPin(id, false, route)
+  await toggleSessionUnread(id, false, route)
+}
+function marksOf(id, backing) {
+  const unread = [...backing.entries()].filter(([k]) => k.startsWith('unread.')).flatMap(([, v]) => v)
+  return {
+    tags: getSessionTags(id, route),
+    colour: getSessionColorOverride(id, route),
+    pinned: isSessionPinned(id, {}, route),
+    unread: unread.includes(id)
+  }
+}
+const NO_MARKS = { tags: [], colour: null, pinned: false, unread: false }
+const ALL_MARKS = { tags: ['gone-tag'], colour: '#3366ff', pinned: true, unread: true }
+
+test('row Delete removes the chat’s tags, pin, colour and unread mark; another chat keeps its own (real gateway)', { skip }, async () => {
+  useBackend()
+  const backing = new Map()
+  setPluginStorage({ get: (k, d) => (backing.has(k) ? backing.get(k) : d), set: (k, v) => backing.set(k, v), remove: k => backing.delete(k) })
+  const [gone, kept] = await seed(2)
+  await markChat(gone)
+  await markChat(kept)
+  assert.deepEqual(marksOf(gone, backing), ALL_MARKS, 'control: the marks are stored first')
+
+  await rowDeleteConfirm({ id: gone, title: `Title ${gone}`, message_count: 4 }).props.onConfirm()
+
+  assert.equal((await listed()).some(s => s.id === gone), false, 'control: deleted in the real store')
+  assert.deepEqual(marksOf(gone, backing), NO_MARKS)
+  assert.deepEqual(marksOf(kept, backing), ALL_MARKS)
+  assert.equal(getAllRouteTags(route).includes('gone-tag'), true, 'the tag stays while another chat has it')
+})
+
+test('bulk Delete removes the marks of the deleted chats only, not of a refused one (real gateway)', { skip }, async () => {
+  useBackend()
+  const backing = new Map()
+  setPluginStorage({ get: (k, d) => (backing.has(k) ? backing.get(k) : d), set: (k, v) => backing.set(k, v), remove: k => backing.delete(k) })
+  const [gone, held] = await seed(2)
+  const runtime = (await gw.call('session.resume', { session_id: held, lazy: true })).session_id
+  await setRunning(runtime, true)
+  await markChat(gone)
+  await markChat(held)
+  try {
+    const outcome = await bulkMutate('delete', [gone, held], route)
+    assert.deepEqual(outcome.done, [gone], 'control: the chat at work is not deleted')
+    assert.deepEqual(marksOf(gone, backing), NO_MARKS)
+    assert.deepEqual(marksOf(held, backing), ALL_MARKS)
+  } finally {
+    selectionAtom.set(EMPTY)
+    await setRunning(runtime, false)
+    await gw.call('session.close', { session_id: runtime })
+  }
+})
+
+test('the last chat with a tag deleted: the tag leaves the tag filter bar (real gateway)', { skip }, async () => {
+  useBackend()
+  const backing = new Map()
+  setPluginStorage({ get: (k, d) => (backing.has(k) ? backing.get(k) : d), set: (k, v) => backing.set(k, v), remove: k => backing.delete(k) })
+  const [only] = await seed(1)
+  setSessionTags(only, ['lonely'], route)
+  assert.ok(getAllRouteTags(route).includes('lonely'))
+  await rowDeleteConfirm({ id: only, title: `Title ${only}`, message_count: 4 }).props.onConfirm()
+  assert.equal(getAllRouteTags(route).includes('lonely'), false)
+})
+
+// preview.8 (N2): "Sessions that are currently running are skipped". The Desktop busy map is keyed
+// by runtime id, so it never matched a stored id; bulk actions now read the route's own roster.
+test('bulk Archive skips a chat whose turn is running; an open idle chat and a stored one are archived (real gateway)', { skip }, async () => {
+  useBackend()
+  const [running, openIdle, stored] = await seed(3)
+  const runningRt = (await gw.call('session.resume', { session_id: running, lazy: true })).session_id
+  const idleRt = (await gw.call('session.resume', { session_id: openIdle, lazy: true })).session_id
+  await gw.call('__set_running__', { session_id: runningRt, running: true })
+  try {
+    const roster = (await gw.call('session.active_list', {})).sessions
+    assert.equal(roster.find(s => s.session_key === running)?.status, 'working', 'control: the real roster says working')
+    assert.equal(roster.find(s => s.session_key === openIdle)?.status, 'idle', 'control: and idle for the other')
+    selectionAtom.set(addToSelection(EMPTY, route, [running, openIdle, stored]))
+
+    const outcome = await bulkMutate('archive', [running, openIdle, stored], route)
+
+    assert.deepEqual(outcome.skipped, [running], 'the running chat is skipped')
+    assert.deepEqual(outcome.done.sort(), [openIdle, stored].sort())
+    assert.deepEqual(await flags(running), { archived: false, hidden: false }, 'and not archived under the agent')
+    assert.deepEqual(await flags(openIdle), { archived: true, hidden: false })
+    assert.deepEqual(await flags(stored), { archived: true, hidden: false })
+    assert.deepEqual(selectionFor(selectionAtom.get(), route), [running], 'the skipped chat stays ticked')
+    assert.match(host.lastNotification.message, /1 skipped \(running\)/)
+  } finally {
+    selectionAtom.set(EMPTY)
+    await gw.call('__set_running__', { session_id: runningRt, running: false })
+    await gw.call('session.close', { session_id: runningRt })
+    await gw.call('session.close', { session_id: idleRt })
   }
 })

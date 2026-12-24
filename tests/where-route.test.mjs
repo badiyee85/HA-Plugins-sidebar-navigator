@@ -23,7 +23,7 @@ async function whereDialogFor(open, answers = new Map()) {
   const pending = []
   setQueryMock(options => {
     const key = JSON.stringify(options.queryKey)
-    if (!answers.has(key) && options.enabled && String(options.queryFn).includes('projects.tree')) pending.push([key, options.queryFn])
+    if (!answers.has(key) && options.enabled && options.queryKey[1] === 'projects-list') pending.push([key, options.queryFn])
     return answers.has(key) ? { status: 'success', data: answers.get(key) } : { status: 'pending', data: undefined }
   })
   try {

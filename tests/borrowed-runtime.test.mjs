@@ -34,19 +34,22 @@ test('E2 a chat that nobody else opened is closed again, also after a failure', 
 
 test('E4 a chat that is live elsewhere and needs a resume here is not closed', async () => {
   // A canonical backend: every live row has equal times, so only "it was already open" protects it.
-  reset()
-  const calls = []
-  setRouteMockHandler(async (method, params) => {
-    calls.push(method)
-    if (method === 'session.active_list') return { sessions: [{ id: 's1', session_key: 's1', status: 'idle', started_at: 1, last_active: 1 }] }
-    if (method === 'session.resume') return { session_id: 's1' }
-    if (method === 'session.title' && !calls.includes('session.resume')) {
-      throw new Error('Session revision unavailable; reopen the session before editing metadata')
-    }
-    return { title: params.title }
-  })
-  assert.deepEqual(await renameSession({ id: 's1' }, legacy, 'New name'), { title: 'New name' })
-  assert.deepEqual(calls, ['session.active_list', 'session.title', 'session.resume', 'session.title'], 'no session.close')
+  // Two refusals ask for a resume: this window never opened the chat, or another window changed it since.
+  for (const refusal of ['Session revision unavailable; reopen the session before editing metadata', 'revision_conflict']) {
+    reset()
+    const calls = []
+    setRouteMockHandler(async (method, params) => {
+      calls.push(method)
+      if (method === 'session.active_list') return { sessions: [{ id: 's1', session_key: 's1', status: 'idle', started_at: 1, last_active: 1 }] }
+      if (method === 'session.resume') return { session_id: 's1' }
+      if (method === 'session.title' && !calls.includes('session.resume')) {
+        throw new Error(refusal)
+      }
+      return { title: params.title }
+    })
+    assert.deepEqual(await renameSession({ id: 's1' }, legacy, 'New name'), { title: 'New name' })
+    assert.deepEqual(calls, ['session.active_list', 'session.title', 'session.resume', 'session.title'], 'no session.close')
+  }
 })
 
 test('E1 an answer without times is not proof that nobody opened the chat', async () => {

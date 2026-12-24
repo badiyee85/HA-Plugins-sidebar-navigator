@@ -20,11 +20,11 @@ sys.path.insert(0, os.environ["HERMES_AGENT_DIR"])
 home = Path(os.environ["HERMES_HOME"])
 from hermes_state import SessionDB  # noqa: E402
 
-for name in ("tabby",):
+for name in ("writer",):
     (home / "profiles" / name).mkdir(parents=True, exist_ok=True)
 
 
-def seed(db_home: Path, rows):
+def seed(db_home: Path, rows, pinned_ids=()):
     old = os.environ["HERMES_HOME"]
     os.environ["HERMES_HOME"] = str(db_home)
     try:
@@ -33,14 +33,16 @@ def seed(db_home: Path, rows):
             db.create_session(sid, "desktop", model="test-model")
             for i in range(msgs):
                 db.append_message(sid, "user" if i % 2 == 0 else "assistant", f"message {i} of {sid}")
+            if sid in pinned_ids:
+                db._store.sessions.set_pinned(sid, True)
             time.sleep(0.05)
         return db
     finally:
         os.environ["HERMES_HOME"] = old
 
 
-seed(home, [("default-old", 2), ("default-new", 2)])
-tabby_db = seed(home / "profiles" / "tabby", [("tabby-chat", 2)])
+seed(home, [("default-old", 2), ("default-new", 2)], pinned_ids=("default-old",))
+writer_db = seed(home / "profiles" / "writer", [("writer-chat", 2)], pinned_ids=("writer-chat",))
 # Resume the OLD default chat now: it was created first and is active last.
 os.environ["HERMES_HOME"] = str(home)
 resume_db = SessionDB()
@@ -51,16 +53,16 @@ from hermes_cli.web_routers import profiles as web  # noqa: E402
 
 # Point the profile fan-out at the throwaway profiles only: enumeration reads the machine's
 # real profile root, which a test must never touch.
-web._profile_targets = lambda label: [("default", home), ("tabby", home / "profiles" / "tabby")]  # type: ignore[assignment]
+web._profile_targets = lambda label: [("default", home), ("writer", home / "profiles" / "writer")]  # type: ignore[assignment]
 
-request = SimpleNamespace(headers={}, query_params={})
+request = SimpleNamespace(headers={}, query_params={}, scope={})
 response = web.get_profiles_sessions(
     request,  # type: ignore[arg-type]
     limit=500, offset=0, min_messages=0, archived="exclude", order="created", profile="all",
     source=None, sources=None, exclude_sources=None, full=False, search=None, active_before=None,
     max_messages=None, exclude_pinned=False)
 payload = json.loads(response.body if hasattr(response, "body") else json.dumps(response))
-keep = ("id", "profile", "started_at", "last_active", "message_count", "source", "archived")
+keep = ("id", "profile", "started_at", "last_active", "message_count", "source", "archived", "pinned")
 print(json.dumps({
     "total": payload.get("total"),
     "errors": payload.get("errors"),

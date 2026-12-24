@@ -7,7 +7,8 @@ import {
   closeWhereDialog,
   SessionRow,
   ProjectCard,
-  NavigatorShell
+  NavigatorShell,
+  browseStateAtom
 } from '../desktop-plugin/desktop/plugin.js'
 
 test('Where Dialog State Primitives & Atoms', async (t) => {
@@ -20,7 +21,7 @@ test('Where Dialog State Primitives & Atoms', async (t) => {
   })
 
   await t.test('openWhereDialog(route) updates state with open: true and preserves route', () => {
-    const testRoute = { connectionId: 'local', mode: 'local', profile: 'tabby', targetProfile: 'tabby' }
+    const testRoute = { connectionId: 'local', mode: 'local', profile: 'writer', targetProfile: 'writer' }
     openWhereDialog(testRoute)
     assert.deepEqual(whereStateAtom.get(), { open: true, route: testRoute })
     assert.equal(whereOpenAtom.get(), true)
@@ -150,5 +151,24 @@ test('Where Dialog & Context Menu Component Invariants', async (t) => {
       return Boolean(span)
     })
     assert.ok(chooseItem, 'Root ContextMenu must have "New session (choose location)…"')
+  })
+
+  // preview.7: the restored background item must open the chooser on the chosen profile.
+  await t.test('the background "New session (choose location)…" opens the chooser on the chosen profile', () => {
+    closeWhereDialog()
+    browseStateAtom.set({ manual: true, selected: testRoute, unavailable: null })
+    try {
+      const rendered = NavigatorShell()
+      const rootContextMenu = rendered.props.children.find(c => c && c.type === 'ContextMenu')
+      const menuContent = rootContextMenu.props.children.find(c => c && c.type === 'ContextMenuContent')
+      const chooseItem = menuContent.props.children.flat().filter(Boolean)
+        .find(it => it.props?.children?.find?.(c => c && c.props?.children === 'New session (choose location)…'))
+      assert.equal(chooseItem.props.disabled, false)
+      chooseItem.props.onSelect()
+      assert.deepEqual(whereStateAtom.get(), { open: true, route: testRoute })
+    } finally {
+      closeWhereDialog()
+      browseStateAtom.set({ manual: false, selected: null, unavailable: null })
+    }
   })
 })

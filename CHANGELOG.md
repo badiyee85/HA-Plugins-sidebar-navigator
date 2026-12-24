@@ -2,6 +2,58 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 3.0.0 (2026-12-24)
+
+**Navigator gets a server half: Decisions and Notes.** All features of 0.12.2 stay. The table of all features, each with its test, is `docs/FEATURES-ONE.md`.
+
+**Before you update: if you installed 0.12.x in the Desktop app, uninstall it first, then install 3.0.0.** Your tags, pins, colours, unread marks and saved views stay. Without the uninstall, Desktop continues to run the old version and shows the error `duplicate id "ha-sidebar-navigator"`. The README has the steps for each way to install, under "Update from 0.12.x".
+
+### Added
+
+- **Decisions** tab: the questions and permission requests that wait on you, and below them the trail of how each earlier one ended. An answer button opens the chat and puts the answer in its message box. You send it. A message that you have not sent is never replaced.
+- The tool `navigator_decision`: an agent can park a question for you, list its open questions and settle them. The command line `navctl.py` does the same in a terminal.
+- **Catch questions from chats**, a switch in the Decisions tab. It is **off** by default. While it is on, Navigator also collects the questions that an agent left open and the requests that timed out.
+- The trail keeps your answer, or your next message when the agent marked no message as the answer. This works only while question catching is on. The README lists which words are kept and which are not.
+- **Notes** tab: short notes with a timer, as pages or as a list, with an export. A note is private. You can tie it to one chat, and the agent of that chat sees it only after you switch note sharing on and confirm a dialog.
+- A question badge on rows, and the **Asked me** and **Pinned** filters in **All agents**.
+- **All agents** reads again every 60 seconds while it shows, when the window gets focus, and after a chat turn. It also shows an old chat that was used again.
+- Rows show the unread mark as a bold title and the colour as a small bar. The filter of **Projects** finds a project by its name. A tag can use the letters of every script.
+
+### Changed
+
+- **Archive** also unpins the chat, as Desktop's own Archive does. The row **Archive** refuses a chat that is still at work.
+- **Delete** works on a chat that is open but idle: Navigator closes it first, as the official sidebar does. A chat that is at work is not deleted. **Delete** also removes Navigator's own marks of the chat.
+- **Select all** ticks only the rows that show. The bulk bar says how many ticked chats do not show.
+- When you open a chat from Navigator, its unread mark goes.
+- In **All agents**, the header **+** and the background item for a new session are off, because that view shows no profile.
+- The first time that an agent shows, Navigator gives Desktop each pin that it stored for that agent, once. A chat that you pinned in Navigator and later unpinned in the official sidebar is then pinned there again. You can unpin it.
+
+### Fixed
+
+- **Archive** and **Rename** work for a chat that another window of a shared backend changed.
+- A pin on a chat of another agent stays when you open a chat of that agent.
+- **Refresh** in **All agents** brings back a machine that was offline. A profile that you chose stays your choice when its machine is away for a moment.
+- **Projects** shows the error of a failed read, with **Try again**. It said "No matching sessions".
+- The location dialog that you open from a row lists the projects of that row's agent.
+- The tag filters work with Enter and Space.
+
+### Disclosure
+
+- New in this version: one tool, three hooks (`pre_llm_call`, `post_tool_call`, `post_llm_call`), REST routes under `/api/plugins/ha-sidebar-navigator/`, and the folder `navigator-decisions/` in the Hermes home for decisions, notes, the trail and the settings.
+- While the server half is on, each new chat gets a fixed text of about 2,000 characters in its system prompt. It tells the agent about Decisions and the tool. It holds no text from your chats.
+- The hooks look at chat text only while question catching is on. With catching on, they read each reply, each message that you send, and tool calls with their results. They store open questions, timed-out requests and your later messages in those chats, on the machine of that agent. A message that looks like it holds a secret is not kept. This check is not complete.
+- With catching on, a short note with the questions of that chat can go to your model provider with your message. Notes go there only after a consent dialog.
+- **All agents** makes more reads: one for each machine every 60 seconds while it shows, and one more for the agent in focus. For a machine with more than 500 chats, it also reads up to 10 agents there, each at most once in 5 minutes unless you refresh.
+- The server half reads two undocumented values of Hermes, to tell a script and a live voice call from a message that you typed.
+
+### Known limits
+
+- Desktop shows no Update button for a 0.12.x that was installed in the app.
+- The answers in the trail need Hermes 1.0.3 or later.
+- A message that you send while the agent is at work is not a new turn, so the trail does not keep it.
+- A turn that starts between the check and the close of a **Delete** ends. The gateway has no conditional close.
+- Not tested in a Desktop window, on macOS or on Windows.
+
 ## 0.12.2 (2026-12-23)
 - Fixed: **Archive** archives. The row menu and the bulk action sent `session.set_hidden`, so the chat was in neither the recent list nor the archived list. They now send `session.archive`, and the chat is in Desktop's Archived chats. The call takes the stored chat id, so Navigator does not open and close the chat for it, and the chat is not marked ended. Only a shared (canonical) backend can ask for a resume first; Navigator then resumes the chat once and sends the archive again. Archive needs Hermes 0.21.6 or later. On an older one (0.21.1 to 0.21.5) an error shows and the chat stays where it is. Nothing is hidden instead.
 - Fixed: bulk **Move**, **Archive** and **Delete** skip a chat with a turn in flight, on local and remote routes. The check compared stored ids with Desktop's runtime ids and never matched. It now reads `session.active_list` of the route once for each batch, and every status except `idle` counts. If that read fails, the batch changes nothing and says so.

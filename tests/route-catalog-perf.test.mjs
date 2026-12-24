@@ -19,7 +19,8 @@ import {
   prefetchTimeline,
   queryKey,
   requestForRoute,
-  sessionListQuery
+  sessionListQuery,
+  viewAtom
 } from '../desktop-plugin/desktop/plugin.js'
 import { host, queryClient, resetRouteMocks, setQueryMock } from './sdk-stub.mjs'
 import { setEffectRunner } from './react-stub.mjs'
@@ -229,4 +230,28 @@ test('opening the Navigator starts the Timeline prefetch', async () => {
   const warmed = prefetched.filter(o => o.queryKey.includes('sessions'))
   assert.equal(warmed.length, 1)
   assert.deepEqual(warmed[0].queryKey, sessionListQuery(legacy).queryKey)
+})
+
+// v2 opens on All agents. That view must not spend a session.list it may never show
+// (preview.7 keeps the v1 warm-up for Projects, where the Timeline is one click away).
+test('opening the Navigator on All agents starts no Timeline prefetch', async () => {
+  resetRouteMocks()
+  const prefetched = []
+  const original = queryClient.prefetchQuery
+  const connection = host.state.connectionId.get()
+  const priorView = viewAtom.get()
+  host.state.connectionId.set('')
+  queryClient.prefetchQuery = async options => { prefetched.push(options) }
+  setEffectRunner(effect => { effect() })
+  try {
+    viewAtom.set('all')
+    NavigatorShell({})
+  } finally {
+    viewAtom.set(priorView)
+    setEffectRunner(null)
+    host.state.connectionId.set(connection)
+    if (original) queryClient.prefetchQuery = original
+    else delete queryClient.prefetchQuery
+  }
+  assert.equal(prefetched.filter(o => o.queryKey.includes('sessions')).length, 0)
 })

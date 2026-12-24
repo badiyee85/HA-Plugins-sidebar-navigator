@@ -18,7 +18,7 @@ const routes = {
   legacy: { connectionId: '__legacy_active__', mode: 'legacy', profile: 'default', targetProfile: 'default' },
   local: { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
   remoteWindow: { connectionId: WINDOW_CONNECTION, mode: 'remote', profile: 'default', targetProfile: 'default' },
-  remoteWindowOtherAgent: { connectionId: WINDOW_CONNECTION, mode: 'remote', profile: 'tabby', targetProfile: 'tabby' },
+  remoteWindowOtherAgent: { connectionId: WINDOW_CONNECTION, mode: 'remote', profile: 'writer', targetProfile: 'writer' },
   remoteOther: { connectionId: OTHER_CONNECTION, mode: 'remote', profile: 'default', targetProfile: 'default' }
 }
 const session = { id: 'stored-1', title: 'Status fixture', message_count: 2 }

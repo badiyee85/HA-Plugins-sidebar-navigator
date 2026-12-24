@@ -52,9 +52,76 @@ export {
   TagPill,
   WhereDialog,
   SessionRow,
+  archiveSession,
+  archiveStoredSession,
   AllRecentBrowser,
   ProjectCard,
   NavigatorShell,
+  DecisionsPanel,
+  DecisionCard,
+  TrailRow,
+  decisionText,
+  decisionAnswerMessage,
+  decisionOtherDraft,
+  decisionApprovalMessage,
+  decisionContinueMessage,
+  decisionChoices,
+  decisionOutcomeLabel,
+  draftDecision,
+  fetchDecisions,
+  navTabAtom,
+  askedOnlyAtom,
+  pinnedOnlyAtom,
+  pinsRevisionAtom,
+  setPinnedOnly,
+  clearPendingPins,
+  decisionSource,
+  resetDecisionSource,
+  refreshEngineSource,
+  engineHealthQuery,
+  NotesPanel,
+  NavMenu,
+  NavDialogs,
+  NewNote,
+  ChatSelect,
+  noteChatChoices,
+  notesChatAtom,
+  linkNote,
+  NOTE_CHAT_NONE_LABEL,
+  NoteBody,
+  TtlSelect,
+  noteTimeLeft,
+  navKeyDelta,
+  pagePosition,
+  stepPage,
+  fetchNotes,
+  fetchEngineSettings,
+  addNote,
+  saveNote,
+  retimeNote,
+  deleteNote,
+  setNoteSharing,
+  setNoteScope,
+  clearTrail,
+  exportNotes,
+  notesViewAtom,
+  notesPageAtom,
+  notesDraftAtom,
+  notesTtlAtom,
+  notesEditAtom,
+  navMenuAtom,
+  navDialogAtom,
+  TTL_CHOICES,
+  DECISIONS_EMPTY_TEXT,
+  CATCH_LABEL,
+  CATCH_ON_TEXT,
+  CATCH_OFF_TEXT,
+  CatchSwitch,
+  NOTES_EMPTY_TEXT,
+  NOTES_OFF_TEXT,
+  CONSENT_TEXT,
+  SCOPE_CONSENT_TITLE,
+  SCOPE_CONSENT_TEXT,
   ProfileSelector,
   BulkBar,
   BulkTagDialog,
@@ -98,7 +165,10 @@ export {
   sessionRecency,
   orderByRecency,
   recentSources,
+  describeAllRecentNotes,
   fetchAllRecent,
+  invalidateRoute,
+  refreshAllRecent,
   keepRecentRow,
   ALL_RECENT_LIMIT,
   LIVE_ACTIVITY_POLL_MS,
@@ -133,9 +203,11 @@ export {
   focusAtom,
   bulkMutate,
   bulkTag,
+  partitionBusy,
   removeFromSelection,
   runBulk,
   selectionAtom,
+  selectSessions,
   selectionFor,
   summarizeBulk,
   summarizeTag,
@@ -276,11 +348,13 @@ function activeRouteFrom(routes, connectionId, profile) {
 function reconcileBrowseState(state, routes, connectionId, profile) {
   const available = normalizeRoutes(routes)
   const active = activeRouteFrom(available, connectionId, profile)
-  const selected = state?.selected ? reconcileRoute(state.selected, available) : null
+  // A choice that is away for now (`unavailable`) stays the user's choice, so it is selected again when it comes back.
+  const choice = normalizeRoute(state?.selected) || normalizeRoute(state?.unavailable)
+  const selected = choice ? reconcileRoute(choice, available) : null
   if (state?.manual) {
     return selected
       ? { manual: true, selected, unavailable: null }
-      : { manual: true, selected: null, unavailable: normalizeRoute(state.selected) }
+      : { manual: true, selected: null, unavailable: choice }
   }
   return { manual: false, selected: active, unavailable: null }
 }
@@ -695,15 +769,28 @@ function orderByRecency(rows) {
 // One flat newest-first list across every agent, for Desktop's default shell, which
 // has none. It reads `host.listPersistedSessions(route, { profile: 'all' })`: ONE
 // request per machine that the source reads straight from state.db, so no agent's
-// gateway is dialled and nothing polls (the query refreshes on open, on Refresh and
-// when its data is stale). The host asks for the newest-created rows and caps one
-// read at 500, so a chat created long ago and resumed today can fall outside it:
-// the panel says so when a machine returns a full page.
+// gateway is dialled. The host asks for the newest-created rows, caps one read at
+// 500 and cannot leave cron or one-shot runs out, so those take places from real
+// chats. For the agent in focus, Navigator's server half adds a second read with
+// those runs removed first and the order by last activity. When a machine returns a
+// full page, its other agents are asked one by one (fetchAgentRecent). The panel
+// names an agent whose older chats can still be missing.
+// The list reads again while it shows (timer), on window focus, and after a chat
+// turn in this window.
 const ALL_RECENT_LIMIT = 500
 const ALL_RECENT_STALE_MS = 30 * 1000
+const ALL_RECENT_POLL_MS = 60 * 1000
+const ALL_RECENT_EVENT_TYPES = ['message.start', 'message.complete']
+const ALL_RECENT_EVENT_GAP_MS = 10 * 1000
 // Sources the official recents leave out (workers, tool runs, one-shot runs, cron).
 const ALL_RECENT_HIDDEN_SOURCES = new Set(['kanban', 'tool', 'oneshot', 'cron'])
 const ALL_RECENT_UNSUPPORTED = 'all_recent_unsupported'
+// The bound on the reads for one agent each: at most this many agents for one read of the list, the agent
+// in focus included. Such an answer is used again for 5 minutes, unless you press Refresh or change a chat there.
+const RECENT_AGENTS_MAX = 10
+const RECENT_AGENT_MS = 5 * 60 * 1000
+// The list waits this long for them. A later answer shows with the next read.
+const RECENT_AGENT_WAIT_MS = 5 * 1000
 
 // One read per machine (connection). A legacy active route has no descriptor: the host reads it with null.
 function recentSources(routes) {
@@ -738,21 +825,148 @@ function recentOwnerOf(session, readConnectionId) {
   return text(session?.connection_id) || readConnectionId
 }
 
-async function fetchAllRecent(routes, transportHost = host) {
+/** The recent chats of one agent from Navigator's server half. Null: no usable answer. Never throws. */
+async function askServerRecent(rest, path) {
+  try {
+    const payload = await rest(path)
+    if (!Array.isArray(payload?.sessions) || payload.errors?.length) return null
+    return {
+      sessions: payload.sessions.filter(Boolean).map(({ connection_id: _ignored, ...session }) => session),
+      full: Number(payload.total) > payload.sessions.length
+    }
+  } catch {
+    return null
+  }
+}
+
+const machineOf = owner => (owner ? text(owner.connectionId) || LEGACY_ACTIVE_CONNECTION : null)
+
+// The server half answers for the focused agent's machine only, so its rows are
+// stamped with that machine and dropped if the focus moves during the read. Any
+// failure leaves the list as the Desktop read gives it.
+async function fetchServerRecent({ rest, ownerNow }) {
+  if (typeof rest !== 'function') return null
+  const before = ownerNow()
+  if (!before) return null
+  const answer = await askServerRecent(rest, `/sessions/recent?limit=${ALL_RECENT_LIMIT}`)
+  const after = ownerNow()
+  if (!answer || !after || machineOf(after) !== machineOf(before) || text(after.profile) !== text(before.profile)) return null
+  return { ...answer, connectionId: machineOf(before), profile: text(before.profile) }
+}
+
+/** Does this page of the Desktop read hold every chat that it was asked for? */
+const wholePage = page => Array.isArray(page?.sessions) && page.sessions.length < ALL_RECENT_LIMIT && !page.errors?.length
+
+/**
+ * The recent chats of one agent: { sessions, covered, full }. First Desktop's own read of that agent, on its
+ * own connection. When that page is full, chats can be missing, and Navigator's server half is asked. That
+ * works only on the machine of the chat in focus: `ctx.rest` always goes there, and `profile` in the path
+ * names the agent. Hermes checks that this Desktop may read it. Never throws.
+ */
+async function fetchAgentRecent(route, transportHost, { rest, ownerNow }) {
+  const own = answer => answer?.sessions.every(session => (text(session?.profile) || 'default') === route.profile)
+  let page = null
+  try {
+    page = await transportHost.listPersistedSessions(isLegacyRoute(route) ? null : route, { profile: route.profile, limit: ALL_RECENT_LIMIT })
+  } catch {
+    // The server half may still answer.
+  }
+  const sessions = Array.isArray(page?.sessions) && own(page) ? page.sessions : []
+  if (own(page) && wholePage(page)) return { sessions, covered: true, full: false }
+  // Desktop picks the machine at the moment of the call, so nothing may wait between this check and the call.
+  if (typeof rest === 'function' && machineOf(ownerNow()) === route.connectionId) {
+    const answer = await askServerRecent(rest, `/sessions/recent?limit=${ALL_RECENT_LIMIT}&profile=${encodeURIComponent(route.profile)}`)
+    // A server that does not read `profile` answers for the agent in focus: that is no answer of this one.
+    if (own(answer)) return { ...answer, covered: true }
+  }
+  return { sessions, covered: false, full: false }
+}
+
+// route key -> { at, answer }: the last fetchAgentRecent of each agent.
+const agentRecent = new Map()
+
+function agentRecentOnce(route, transportHost, server) {
+  const key = routeKey(route)
+  if (!(Date.now() - agentRecent.get(key)?.at < RECENT_AGENT_MS)) {
+    agentRecent.set(key, { at: Date.now(), answer: fetchAgentRecent(route, transportHost, server) })
+  }
+  const { answer } = agentRecent.get(key)
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve({ sessions: [], covered: false, full: false }), RECENT_AGENT_WAIT_MS)
+    void answer.then(value => {
+      clearTimeout(timer)
+      resolve(value)
+    })
+  })
+}
+
+// The chats this window deleted (row key -> time). Desktop shares equal reads in flight, so a
+// list read that started before the Delete can answer after it and bring the row back until
+// the next read. The rows stay out for as long as Desktop lets one such read run.
+const DELETED_ROW_MS = 60 * 1000
+const deletedRows = new Map()
+
+function noteDeleted(sessionIds, route) {
+  for (const id of sessionIds) deletedRows.set(rowKey(route, id), Date.now())
+}
+
+function justDeleted(key) {
+  return deletedRows.has(key) && Date.now() - deletedRows.get(key) < DELETED_ROW_MS
+}
+
+async function fetchAllRecent(routes, transportHost = host, server = { rest: pluginRest, ownerNow: focusedOwner }) {
   if (typeof transportHost?.listPersistedSessions !== 'function') {
     const unsupported = new Error('“All agents” needs a newer Hermes Desktop (it reads sessions across agents with listPersistedSessions).')
     unsupported.code = ALL_RECENT_UNSUPPORTED
     throw unsupported
   }
   const sources = recentSources(routes)
-  const settled = await Promise.allSettled(
-    sources.map(source => transportHost.listPersistedSessions(source.route, { profile: 'all', limit: ALL_RECENT_LIMIT }))
-  )
+  const [settled, served] = await Promise.all([
+    Promise.allSettled(
+      sources.map(source => transportHost.listPersistedSessions(source.route, { profile: 'all', limit: ALL_RECENT_LIMIT }))
+    ),
+    fetchServerRecent(server)
+  ])
+  if (sources.length > 0 && settled.every(outcome => outcome.status === 'rejected')) {
+    throw new Error(text(settled[0].reason?.message ?? settled[0].reason) || 'read failed')
+  }
+  const focused = sources.some(source => source.connectionId === served?.connectionId) ? served : null
+  const isFocused = route => route.connectionId === focused?.connectionId && route.profile === focused.profile
+  // The answer of the agent in focus is fresh each time. An older one must not count when the focus moves away.
+  const agents = normalizeRoutes(routes)
+  for (const route of agents) if (isFocused(route)) agentRecent.delete(routeKey(route))
+  // A machine whose page is not full gave every chat, so its agents are not asked one by one.
+  const fullMachines = sources.filter((_, index) => settled[index].status === 'fulfilled' && !wholePage(settled[index].value))
+  const toAsk = agents.filter(route => fullMachines.some(m => m.connectionId === route.connectionId) && !isFocused(route))
+  const asked = await Promise.all(toAsk.slice(0, RECENT_AGENTS_MAX - 1).map(async route => ({ route, ...(await agentRecentOnce(route, transportHost, server)) })))
+  const covers = route => isFocused(route) || asked.some(answer => answer.covered && routeKey(answer.route) === routeKey(route))
   const rows = []
   const errors = []
   const capped = []
+  const uncovered = []
+  for (const { connectionId } of fullMachines) {
+    const here = agents.filter(route => route.connectionId === connectionId)
+    const missing = here.filter(route => !covers(route))
+    if (missing.length === here.length) capped.push(connectionId)
+    else uncovered.push(...missing.map(route => routeLabel(route, duplicateProfileNames(agents))))
+  }
   const seen = new Set()
   const lost = new Set()
+  const add = (session, owner) => {
+    if (!keepRecentRow(session)) return
+    const route = recentRouteFor(routes, owner, session.profile)
+    // A chat whose agent is not in the catalogue cannot be opened or changed from here.
+    // Each such chat is counted once, however many reads returned it.
+    if (!route) {
+      lost.add(`${owner}\u0000${session.id}`)
+      return
+    }
+    const key = rowKey(route, session.id)
+    if (seen.has(key) || justDeleted(key)) return
+    seen.add(key)
+    rows.push({ session, route })
+  }
+  for (const session of focused?.sessions ?? []) add(session, focused.connectionId)
   settled.forEach((outcome, index) => {
     const source = sources[index]
     if (outcome.status === 'rejected') {
@@ -760,28 +974,12 @@ async function fetchAllRecent(routes, transportHost = host) {
       return
     }
     const sessions = Array.isArray(outcome.value?.sessions) ? outcome.value.sessions : []
-    if (sessions.length >= ALL_RECENT_LIMIT) capped.push(source.connectionId)
-    for (const session of sessions) {
-      if (!keepRecentRow(session)) continue
-      const owner = recentOwnerOf(session, source.connectionId)
-      const route = recentRouteFor(routes, owner, session.profile)
-      // A chat whose agent is not in the catalogue cannot be opened or changed from here.
-      // Each such chat is counted once, however many reads returned it.
-      if (!route) {
-        lost.add(`${owner}\u0000${session.id}`)
-        continue
-      }
-      const key = rowKey(route, session.id)
-      if (seen.has(key)) continue
-      seen.add(key)
-      rows.push({ session, route })
-    }
+    for (const session of sessions) add(session, recentOwnerOf(session, source.connectionId))
   })
-  if (errors.length === sources.length && sources.length > 0) {
-    throw new Error(errors[0].message)
-  }
+  // Last, because these answers can be 5 minutes old: where a machine gave the chat too, that row counts.
+  for (const { route, sessions } of asked) for (const session of sessions) add(session, route.connectionId)
   rows.sort((a, b) => sessionRecency(b.session) - sessionRecency(a.session))
-  return { rows, errors, capped, unroutable: lost.size }
+  return { rows, errors, capped, uncovered, trimmed: Boolean(focused?.full) || asked.some(answer => answer.full), unroutable: lost.size }
 }
 
 // ── Live activity (active agent) ─────────────────────────────────────────────
@@ -1133,12 +1331,23 @@ function formatLiveActivityParts(liveActivity) {
 }
 
 // The all-agents list is the front door when this Desktop can read it; older builds open on Projects.
-const viewAtom = atom(typeof host?.listPersistedSessions === 'function' ? 'all' : 'projects')
+// 'default' = chosen when the Navigator renders, so a Desktop that publishes
+// listPersistedSessions after this module loads still opens on All agents (preview.8).
+const viewAtom = atom('default')
+function defaultView() {
+  return typeof host?.listPersistedSessions === 'function' ? 'all' : 'projects'
+}
+function resolveView(raw) {
+  return raw === 'all' || raw === 'projects' || raw === 'sessions' ? raw : defaultView()
+}
 const queryAtom = atom('')
 const browseStateAtom = atom({ manual: false, selected: null, unavailable: null })
 // Stand-in for a Desktop that has no focused-busy flag, so SessionRow can read
 // one atom on every render instead of calling a hook only for the focused row.
 const idleBusyAtom = atom(false)
+// The same for a Desktop without host.state.busyBySession: the real useValue throws on a
+// missing store, which blanked every row and project card (preview.8).
+const noBusyMapAtom = atom({})
 
 // WhereDialog state atom: { open: boolean, route: any }
 const whereStateAtom = atom({ open: false, route: null })
@@ -1178,7 +1387,8 @@ function invalidateRoute(route) {
   queryClient.invalidateQueries({ queryKey: queryKey('projects-list', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('project-sessions', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('live-activity', route) })
-  // The All agents list shows this route's chats too.
+  // The All agents list shows this route's chats too: a rename, move, archive or delete shows at once.
+  agentRecent.delete(routeKey(route))
   queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
 }
 
@@ -1288,27 +1498,48 @@ function createMemoryStorage() {
 // colour / tags on every render, and ctx.storage parses JSON on every get, so
 // 500 rows meant thousands of parses. Writes update the cache; clear() drops it
 // (another window changed the stored value).
-// Desktop drops a write that does not fit (or is not allowed) without an error, so
-// set() reads the value back and throws: a change that is not stored must not look saved.
+// Desktop drops a write without an error when the browser storage is full or
+// blocked. So each write is read back, and one that did not land throws: every
+// caller tells the user, and the cache never shows a value that is not stored.
+const NOT_STORED = 'The browser storage of Hermes Desktop is full or blocked, so this change was not saved.'
+
 function withReadCache(storage) {
   const cache = new Map()
+  // Marks of the preview build that could not be stored yet (see carryPreviewMarks): they show
+  // from memory, and the next write of that key that lands contains them.
+  const held = new Map()
+  const toFlag = new Set()
+  const landed = key => {
+    held.delete(key)
+    if (!toFlag.has(key)) return
+    storage.set(CARRIED_PREFIX + key, true)
+    if (storage.get(CARRIED_PREFIX + key, null) === true) toFlag.delete(key)
+  }
   return {
     get(key, fallback) {
+      if (held.has(key)) return held.get(key)
       if (!cache.has(key)) cache.set(key, storage.get(key, null))
       const value = cache.get(key)
       return value === null || value === undefined ? fallback : value
     },
+    hold(key, value) {
+      held.set(key, value)
+      toFlag.add(key)
+    },
     set(key, value) {
       storage.set(key, value)
       if (JSON.stringify(storage.get(key, null)) !== JSON.stringify(value)) {
-        cache.delete(key)
-        throw new Error('Desktop storage is full or blocked, so Navigator could not save this change.')
+        cache.delete(key) // the next read shows what is stored
+        throw new Error(NOT_STORED)
       }
       cache.set(key, value)
+      landed(key)
     },
     remove(key) {
       storage.remove(key)
+      if (storage.get(key, null) !== null) throw new Error(NOT_STORED)
       cache.set(key, null)
+      landed(key)
     },
     clear() {
       cache.clear()
@@ -1316,30 +1547,177 @@ function withReadCache(storage) {
   }
 }
 
+// ── Carry-over from the 2.0.0 preview build ──
+//
+// The public line (0.x) had this plugin's id, so its marks are already in ctx.storage. The preview
+// build had its own id. Desktop keeps ctx.storage as JSON under `hermes.plugin.<plugin id>.<key>`
+// in localStorage (apps/desktop/src/contrib/plugin.ts), so ctx.storage cannot see the preview's
+// marks. At each start, every preview key that was not carried yet is added to this plugin's value.
+// Nothing under the preview's id is changed or deleted. A key counts as carried only after the new
+// value and its flag were read back, so a full storage tries again at the next start.
+const PREVIEW_ID = 'sidebar-navigator-v2forked'
+const PREVIEW_PREFIX = `hermes.plugin.${PREVIEW_ID}.`
+const CARRIED_PREFIX = 'carriedFromPreview.'
+const BEFORE_PREVIEW_PREFIX = 'beforePreview.'
+const PREVIEW_TAGS_FLAG = 'v1TagsImported' // set when the preview had copied the public line's tags
+
+function previewValue(key) {
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_PREFIX + key)
+    return raw === null ? null : JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+// Every preview key with its value. A tag flag with no tags means that the user removed them all.
+function previewMarks() {
+  const marks = new Map()
+  try {
+    const page = window.localStorage
+    for (let i = 0; i < page.length; i += 1) {
+      const name = page.key(i)
+      if (!name?.startsWith(PREVIEW_PREFIX)) continue
+      const key = name.slice(PREVIEW_PREFIX.length)
+      if (!key.startsWith(`${PREVIEW_TAGS_FLAG}.`)) marks.set(key, previewValue(key))
+      else {
+        const tagsKey = TAGS_STORAGE_BASE + key.slice(PREVIEW_TAGS_FLAG.length)
+        if (page.getItem(PREVIEW_PREFIX + tagsKey) === null) marks.set(tagsKey, {})
+      }
+    }
+  } catch {
+    // No page storage: nothing to carry.
+  }
+  return marks
+}
+
+const listOf = value => (Array.isArray(value) ? value : [])
+const mapOf = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+
+// One value from both. The preview's value is the newer one, so it goes first and wins a conflict.
+// `dropped` says that something of `own` is not in the result.
+function mergePreview(key, own, preview) {
+  const [base, scope] = key.split('.v2.')
+  if (base === 'pins' || base === 'unread') return { value: [...new Set([...listOf(preview), ...listOf(own)])] }
+  if (base === 'colors') return { value: { ...mapOf(own), ...mapOf(preview) } }
+  if (base === 'views') {
+    const names = new Set(listOf(preview).map(view => normalizeViewName(view?.name).toLowerCase()))
+    const value = [...listOf(preview), ...listOf(own).filter(view => !names.has(normalizeViewName(view?.name).toLowerCase()))]
+    return { value, dropped: value.length > VIEWS_MAX }
+  }
+  if (base === TAGS_STORAGE_BASE) {
+    const tags = cleanTagsMap(preview)
+    const all = mergeTagMaps(tags, cleanTagsMap(own))
+    // The preview had these tags already: one that is missing there was removed by the user.
+    if (previewValue(`${PREVIEW_TAGS_FLAG}.v2.${scope}`) !== true) return { value: all }
+    return { value: tags, dropped: JSON.stringify(all) !== JSON.stringify(tags) }
+  }
+  return { value: own ?? preview }
+}
+
+function carryPreviewMarks() {
+  if (typeof window === 'undefined') return
+  for (const [key, preview] of previewMarks()) {
+    if (preview === null) continue // damaged: nothing to carry
+    if (pluginStorage.get(CARRIED_PREFIX + key, false) === true) continue
+    const own = pluginStorage.get(key, null)
+    const { value, dropped } = mergePreview(key, own, preview)
+    try {
+      if (dropped) pluginStorage.set(BEFORE_PREVIEW_PREFIX + key, own)
+      pluginStorage.set(key, value)
+      pluginStorage.set(CARRIED_PREFIX + key, true)
+    } catch {
+      pluginStorage.hold(key, value)
+    }
+  }
+}
+
 // Replaced by ctx.storage in register(). The in-memory default keeps helpers
 // usable before registration and in tests.
 let pluginStorage = withReadCache(createMemoryStorage())
+
+// Runs one change of a stored mark from a click. False (and an error shown) when it was not stored.
+function saveMark(change, title) {
+  try {
+    change()
+    return true
+  } catch (err) {
+    host.notifyError?.(err, title)
+    return false
+  }
+}
+
 let pluginOs = null
 // Routes whose legacy localStorage tags were already looked for this session.
 const legacyTagsChecked = new Set()
-// Routes whose legacy tags could not be stored yet: the legacy copy is the only one.
-const legacyTagsUnsaved = new Set()
+
+const PINNED_ONLY_STORAGE_KEY = 'ui.pinnedOnly'
+const pinnedOnlyAtom = atom(false)
+// The row marks revision: pins, and since preview.8 also the unread marks and colours. Rows read
+// those marks on every render and subscribe to this one atom; the storage event bumps it.
+const pinsRevisionAtom = atom(0)
+let pinsRevisionCounter = 0
+function bumpPinsRevision() {
+  pinsRevisionCounter += 1
+  pinsRevisionAtom.set(pinsRevisionCounter)
+}
+// Optimistic active-route pin toggles (rowKey -> { pinned, at }). They end when a list read
+// confirms the new value, and at the latest after PIN_OVERRIDE_MS: a later unpin in the official
+// sidebar must show. All agents reads again on the toggle, so 30 s is more than one read.
+const PIN_OVERRIDE_MS = 30 * 1000
+const pendingPinOverrides = new Map()
+// The last pin value that Desktop's own list gave for a chat of the active agent (rowKey -> boolean).
+// Timeline rows of a standalone gateway carry no `pinned`; without this they would show
+// Navigator's own copy for ever.
+const knownServerPins = new Map()
+// The pins that Desktop did not get: Desktop takes a pin only for the agent that it shows. They wait
+// here until their agent is the one that shows (sendUnsentPins). No list for a route means that every
+// pin there may be unsent, because the versions before 3.0.0 did not note it.
+const UNSENT_PINS = 'pinsUnsent'
+function clearPendingPins() {
+  pendingPinOverrides.clear()
+  knownServerPins.clear()
+}
+function hydratePinnedOnly() {
+  const stored = pluginStorage.get(PINNED_ONLY_STORAGE_KEY, false)
+  pinnedOnlyAtom.set(stored === true)
+}
+function setPinnedOnly(next) {
+  const flag = Boolean(next)
+  pinnedOnlyAtom.set(flag)
+  try {
+    if (flag) pluginStorage.set(PINNED_ONLY_STORAGE_KEY, true)
+    else pluginStorage.remove(PINNED_ONLY_STORAGE_KEY)
+  } catch {
+    // A view choice, not a mark: it works now and is only not remembered.
+  }
+  return flag
+}
 
 function setPluginContext(ctx) {
   if (ctx?.storage) {
     pluginStorage = withReadCache(ctx.storage)
     legacyTagsChecked.clear()
-    legacyTagsUnsaved.clear()
+    pendingTagCopies.clear()
     tagsMapCache.clear()
+    clearPendingPins()
+    carryPreviewMarks()
+    hydratePinnedOnly()
   }
   pluginOs = ctx?.os ?? null
+  pluginRest = typeof ctx?.rest === 'function' ? (path, opts) => ctx.rest(path, opts) : null
+  resetDecisionSource() // a new load reads /health again
+  agentRecent.clear()
 }
 
 function setPluginStorage(storage) {
   pluginStorage = withReadCache(storage || createMemoryStorage())
   legacyTagsChecked.clear()
-  legacyTagsUnsaved.clear()
+  pendingTagCopies.clear()
   tagsMapCache.clear()
+  clearPendingPins()
+  carryPreviewMarks()
+  hydratePinnedOnly()
 }
 
 // Is this route the profile the Desktop window is showing right now? Only then
@@ -1400,15 +1778,6 @@ async function copyWithToast(value, label) {
   return ok
 }
 
-// For click handlers that write Navigator's own storage: a failed write is shown.
-function reportStorageError(title, change) {
-  try {
-    change()
-  } catch (err) {
-    host.notifyError?.(err, title)
-  }
-}
-
 function readIdList(route, base) {
   const key = storageKey(base, route)
   if (!key) return []
@@ -1424,8 +1793,48 @@ function writeIdList(route, base, list) {
   return true
 }
 
+function readUnsentPins(route) {
+  const pins = readIdList(route, 'pins')
+  const stored = pluginStorage.get(storageKey(UNSENT_PINS, route), null)
+  return Array.isArray(stored) ? pins.filter(id => stored.includes(id)) : pins
+}
+
+/** The agent of `route` shows now: give Desktop, once, the pins that only Navigator has. */
+function sendUnsentPins(route) {
+  if (!storageKey(UNSENT_PINS, route) || !isActiveRoute(route) || typeof host?.sessions?.pin !== 'function') return
+  const unsent = readUnsentPins(route)
+  if (!unsent.length) return
+  try {
+    pluginStorage.set(storageKey(UNSENT_PINS, route), [])
+  } catch {
+    return // not noted, so not sent: each start would send them again. They still show as pinned.
+  }
+  for (const id of unsent.reverse()) { // Desktop puts a new pin last; Navigator's list has the newest first
+    const pinKey = rowKey(route, id)
+    if (knownServerPins.get(pinKey) === true) continue
+    // Desktop stores the pin when it has loaded the row of that chat. That can take longer than
+    // PIN_OVERRIDE_MS, so this one shows until a list read confirms it.
+    pendingPinOverrides.set(pinKey, { pinned: true, at: Infinity })
+    host.sessions.pin(id, true)
+  }
+  void queryClient?.invalidateQueries?.({ queryKey: ALL_RECENT_KEY })
+  bumpPinsRevision()
+}
+
 function isSessionPinned(sessionId, session, route) {
+  const pinKey = rowKey(route, sessionId)
+  const override = pendingPinOverrides.get(pinKey)
+  if (override) {
+    const over = Date.now() - override.at >= PIN_OVERRIDE_MS
+    if (!over && session?.pinned !== override.pinned) return override.pinned
+    pendingPinOverrides.delete(pinKey)
+  }
+  const desktopPins = isActiveRoute(route) && typeof host?.sessions?.pin === 'function'
+  if (desktopPins && typeof session?.pinned === 'boolean') knownServerPins.set(pinKey, session.pinned)
   if (session?.pinned === true) return true
+  if (desktopPins && readUnsentPins(route).includes(sessionId)) return true
+  if (desktopPins && session?.pinned === false) return false
+  if (desktopPins && knownServerPins.has(pinKey)) return knownServerPins.get(pinKey)
   return readIdList(route, 'pins').includes(sessionId)
 }
 
@@ -1448,16 +1857,44 @@ function setSessionColorOverride(sessionId, color, route) {
   if (Object.keys(map).length) pluginStorage.set(key, map)
   else pluginStorage.remove(key)
   if (isActiveRoute(route)) host.sessions?.setColor?.(sessionId, color || null)
+  bumpPinsRevision() // the row marks revision: every mounted row of this chat repaints
 }
 
 async function toggleSessionPin(sessionId, currentlyPinned, route) {
   const list = readIdList(route, 'pins')
+  const nextVal = !currentlyPinned
   const next = currentlyPinned
     ? list.filter(id => id !== sessionId)
     : [sessionId, ...list.filter(id => id !== sessionId)]
-  if (!writeIdList(route, 'pins', next)) throw new Error('Navigator storage is unavailable.')
-  if (isActiveRoute(route)) host.sessions?.pin?.(sessionId, !currentlyPinned)
-  return !currentlyPinned
+  // On the active agent Desktop owns the pin and sends it to the backend, so the pin
+  // works also when Navigator's own copy cannot be stored.
+  const desktopPins = isActiveRoute(route) && typeof host?.sessions?.pin === 'function'
+  const noteUnsent = () => {
+    const key = storageKey(UNSENT_PINS, route)
+    const stored = key ? pluginStorage.get(key, null) : null
+    if (!key || (!desktopPins && stored === null)) return // no list: every pin counts as unsent already
+    const unsent = readUnsentPins(route).filter(id => id !== sessionId)
+    if (nextVal && !desktopPins) unsent.unshift(sessionId)
+    if (JSON.stringify(unsent) !== JSON.stringify(stored)) pluginStorage.set(key, unsent)
+  }
+  const storePin = () => {
+    if (!writeIdList(route, 'pins', next)) throw new Error('Navigator storage is unavailable.')
+  }
+  for (const write of [noteUnsent, storePin]) {
+    try {
+      write()
+    } catch (err) {
+      if (!desktopPins) throw err
+    }
+  }
+  if (desktopPins) {
+    pendingPinOverrides.set(rowKey(route, sessionId), { pinned: nextVal, at: Date.now() })
+    knownServerPins.set(rowKey(route, sessionId), nextVal)
+    host.sessions.pin(sessionId, nextVal)
+    void queryClient?.invalidateQueries?.({ queryKey: ALL_RECENT_KEY })
+  }
+  bumpPinsRevision()
+  return nextVal
 }
 
 async function toggleSessionUnread(sessionId, currentlyUnread, route) {
@@ -1466,7 +1903,36 @@ async function toggleSessionUnread(sessionId, currentlyUnread, route) {
     ? list.filter(id => id !== sessionId)
     : [sessionId, ...list.filter(id => id !== sessionId)]
   if (!writeIdList(route, 'unread', next)) throw new Error('Navigator storage is unavailable.')
+  bumpPinsRevision()
   return !currentlyUnread
+}
+
+// After a Delete: drop Navigator's own marks of the gone chats on that route (tags, pin, colour,
+// unread), so a tag with no chat leaves the tag bar (preview.8; v1 kept them for ever). Desktop's
+// own pin and colour stores are Desktop's to clean. Archive keeps them: an archived chat comes back.
+function forgetSessionMarks(sessionIds, route) {
+  const gone = new Set((sessionIds || []).filter(Boolean))
+  if (!gone.size || !storageKey('pins', route)) return
+  // The chat is deleted at this point, so a failure here must not read as a failed Delete.
+  saveMark(() => {
+    for (const base of ['pins', 'unread']) {
+      const list = readIdList(route, base)
+      if (list.some(id => gone.has(id))) writeIdList(route, base, list.filter(id => !gone.has(id)))
+    }
+    const colours = readColorMap(route)
+    if ([...gone].some(id => id in colours)) {
+      for (const id of gone) delete colours[id]
+      const key = storageKey('colors', route)
+      if (Object.keys(colours).length) pluginStorage.set(key, colours)
+      else pluginStorage.remove(key)
+    }
+    const tags = readSessionTagsMap(route)
+    if ([...gone].some(id => id in tags)) {
+      for (const id of gone) delete tags[id]
+      writeSessionTagsMap(route, tags)
+    }
+  }, 'Deleted, but Navigator could not clear its tags, pin, colour or unread mark')
+  bumpPinsRevision()
 }
 
 // ─── Session Tags Storage & Utilities ────────────────────────────────────────
@@ -1484,19 +1950,24 @@ function bumpTagsRevision() {
   tagsRevisionAtom.set(tagsRevisionCounter)
 }
 
+// Letters and digits of every script are kept. Accents go from Latin letters only (café = cafe):
+// in other scripts the marks are part of the word. The cut counts characters, not UTF-16 halves.
 function normalizeTag(input) {
   if (input == null) return ''
-  return String(input)
-    .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  const clean = String(input)
+    .normalize('NFKD').replace(/(\p{Script=Latin})[\u0300-\u036f]+/gu, '$1')
+    .normalize('NFC')
     .trim()
     .toLowerCase()
     .replace(/\s+/g, '-')
-    .replace(/[^a-z0-9_-]/g, '')
+    // A mark counts only on a letter: an emoji ends with an invisible one.
+    .replace(/(?<![\p{L}\p{M}])\p{M}+|[\uFE00-\uFE0F]|[^\p{L}\p{M}\p{N}_-]/gu, '')
     .replace(/-{2,}/g, '-')
     .replace(/^-+/, '')
-    .slice(0, TAG_MAX_LEN)
-    .replace(/-+$/, '')
+  return [...clean].slice(0, TAG_MAX_LEN).join('').replace(/-+$/, '')
 }
+
+const TAG_REFUSED = 'A tag needs at least one letter or digit.'
 
 function djb2Hash(str) {
   let hash = 5381
@@ -1547,6 +2018,27 @@ function cleanTagsMap(raw) {
   return cleanMap
 }
 
+// Tags copied from an older place that could not be stored yet (tags key -> what to do once they
+// are). The tags show, and the older copy stays, because it is the only stored one. The next
+// tag write that lands contains them, so it finishes the copy; else the next start tries again.
+const pendingTagCopies = new Map()
+
+function deferTagCopy(key, finish) {
+  pendingTagCopies.set(key, [...(pendingTagCopies.get(key) || []), finish])
+}
+
+function finishTagCopies(key) {
+  const pending = pendingTagCopies.get(key) || []
+  pendingTagCopies.delete(key)
+  for (const finish of pending) {
+    try {
+      finish()
+    } catch {
+      deferTagCopy(key, finish)
+    }
+  }
+}
+
 // One-shot import of tags a pre-0.8.1 build saved in localStorage: move them into
 // ctx.storage, then delete the old entry so this never runs twice. When the new copy
 // cannot be stored, the old entry stays, its tags still show, and the import runs again
@@ -1562,24 +2054,14 @@ function migrateLegacyTags(route, key) {
   } catch {
     return {}
   }
+  const dropOldCopy = () => window.localStorage.removeItem(legacyKey)
   try {
     if (Object.keys(migrated).length) pluginStorage.set(key, migrated)
+    dropOldCopy()
   } catch {
-    legacyTagsUnsaved.add(key)
-    legacyTagsChecked.delete(key)
-    return migrated
+    deferTagCopy(key, dropOldCopy)
   }
-  dropLegacyTags(route, key)
   return migrated
-}
-
-function dropLegacyTags(route, key) {
-  legacyTagsUnsaved.delete(key)
-  try {
-    window.localStorage.removeItem(storageKey(LEGACY_TAGS_STORAGE_BASE, route))
-  } catch {
-    // The stored copy wins from now on.
-  }
 }
 
 // Parsed + sanitised tags per route. Rows ask for their tags on every render, so
@@ -1600,8 +2082,9 @@ function tagsMapFor(route) {
   let map = tagsMapCache.get(key)
   if (!map) {
     const stored = pluginStorage.get(key, null)
+    const retryCopy = pendingTagCopies.delete(key)
     if (stored !== null) map = cleanTagsMap(stored)
-    else if (legacyTagsChecked.has(key)) map = {}
+    else if (legacyTagsChecked.has(key) && !retryCopy) map = {}
     else {
       legacyTagsChecked.add(key)
       map = migrateLegacyTags(route, key)
@@ -1609,6 +2092,14 @@ function tagsMapFor(route) {
     tagsMapCache.set(key, map)
   }
   return map
+}
+
+function mergeTagMaps(own, other) {
+  const out = { ...own }
+  for (const [id, tags] of Object.entries(other)) {
+    out[id] = sanitizeTagList([...(out[id] || []), ...tags])
+  }
+  return cleanTagsMap(out)
 }
 
 // A private copy for callers that edit the map before writing it back.
@@ -1622,11 +2113,7 @@ function writeSessionTagsMap(route, map) {
   const cleanMap = cleanTagsMap(map)
   if (Object.keys(cleanMap).length) pluginStorage.set(key, cleanMap)
   else pluginStorage.remove(key)
-  // This write holds the legacy tags too, or the user removed them.
-  if (legacyTagsUnsaved.has(key)) {
-    dropLegacyTags(route, key)
-    legacyTagsChecked.add(key)
-  }
+  finishTagCopies(key)
   tagsMapCache.set(key, cleanMap)
   bumpTagsRevision()
 }
@@ -1670,10 +2157,10 @@ function toggleSessionTag(sessionId, tag, route) {
   const n = normalizeTag(tag)
   if (!sessionId || !n) return
   const cur = getSessionTags(sessionId, route)
-  reportStorageError('Failed to change the tag', () => {
+  saveMark(() => {
     if (cur.includes(n)) removeSessionTag(sessionId, n, route)
     else addSessionTag(sessionId, n, route)
-  })
+  }, 'Failed to change the tag')
 }
 
 function getAllRouteTags(route) {
@@ -1689,26 +2176,32 @@ function getAllRouteTags(route) {
 
 function parseSessionQuery(query) {
   const q = String(query || '').trim()
-  if (!q) return { tags: [], text: [] }
+  if (!q) return { tags: [], text: [], noSuchTag: false }
   const tags = []
   const text = []
+  // `#` and then only characters that a tag cannot have (an emoji): no chat has that tag. A bare
+  // `#` is the start of typing a tag and filters nothing yet.
+  let noSuchTag = false
   const parts = q.split(/\s+/)
   for (const part of parts) {
     if (!part) continue
     if (part.startsWith('#')) {
       const t = normalizeTag(part.slice(1))
+      if (!t && part.length > 1) noSuchTag = true
       if (t && !tags.includes(t)) tags.push(t)
     } else {
       text.push(part.toLowerCase())
     }
   }
-  return { tags, text }
+  return { tags, text, noSuchTag }
 }
 
-function matchesSessionFilter(session, query, tags, legacyMatch) {
+/** `alsoIn`: more text that a search word may be in (the name of the chat's project). */
+function matchesSessionFilter(session, query, tags, legacyMatch, alsoIn = '') {
   const q = String(query || '').trim()
   if (!q) return true
-  const { tags: reqTags, text } = parseSessionQuery(q)
+  const { tags: reqTags, text, noSuchTag } = parseSessionQuery(q)
+  if (noSuchTag) return false
 
   if (reqTags.length > 0) {
     const sessionTags = tags || []
@@ -1721,7 +2214,7 @@ function matchesSessionFilter(session, query, tags, legacyMatch) {
     if (typeof legacyMatch === 'function') {
       return legacyMatch(session, text.join(' '))
     }
-    const searchable = `${session?.title || ''} ${session?.preview || ''} ${session?.id || ''}`.toLowerCase()
+    const searchable = `${session?.title || ''} ${session?.preview || ''} ${session?.id || ''} ${alsoIn}`.toLowerCase()
     for (const term of text) {
       if (!searchable.includes(term)) return false
     }
@@ -1877,7 +2370,7 @@ function summarizeSaveView(result, name) {
     query: 'Type a filter or pick a tag first',
     limit: `You can keep up to ${VIEWS_MAX} views. Delete one first`,
     unavailable: 'Views are unavailable for this profile',
-    storage: 'Desktop storage is full or blocked, so the view was not saved'
+    storage: NOT_STORED
   }
   return { kind: 'error', message: reasons[result.reason] || `Could not save “${normalizeViewName(name)}”` }
 }
@@ -1934,7 +2427,7 @@ function SaveViewDialog({ open, onOpenChange, route, query, mode }) {
 function SavedViewsBar({ route, className }) {
   useValue(viewsRevisionAtom)
   const query = useValue(queryAtom)
-  const mode = useValue(viewAtom)
+  const mode = resolveView(useValue(viewAtom))
   const [saveOpen, setSaveOpen] = useState(false)
   if (!route) return null
 
@@ -1970,10 +2463,10 @@ function SavedViewsBar({ route, className }) {
               className: 'rounded-r-md px-1 py-0.5 text-(--ui-text-quaternary) hover:bg-(--chrome-action-hover) hover:text-(--ui-text-primary)',
               'aria-label': `Delete view ${view.name}`,
               title: 'Delete view',
-              onClick: () => reportStorageError('Failed to delete the view', () => {
-                deleteView(route, view.id)
+              onClick: () => {
+                if (!saveMark(() => deleteView(route, view.id), 'Failed to delete the view')) return
                 host.notify({ kind: 'info', message: `Deleted view “${view.name}”` })
-              }),
+              },
               children: '×'
             })
           ]
@@ -2010,6 +2503,12 @@ function TagPill({ tag, active = false, onClick, onRemove, className, title }) {
     role: onClick ? 'button' : undefined,
     tabIndex: onClick ? 0 : undefined,
     onClick: handleClick,
+    // Enter and Space press the pill itself, not the × inside it.
+    onKeyDown: onClick ? (e) => {
+      if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== e.currentTarget) return
+      e.preventDefault()
+      handleClick(e)
+    } : undefined,
     title: title || (active ? `Active tag filter: #${n}` : `Filter by #${n}`),
     className: `inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.2 text-[0.625rem] font-medium leading-none select-none transition-colors border ${
       active
@@ -2100,16 +2599,14 @@ function TagDialog({ open, onOpenChange, session, route }) {
 
   const handleAdd = (tagToAdd) => {
     const n = normalizeTag(tagToAdd || inputVal)
+    if (!n && inputVal.trim()) host.notify({ kind: 'warning', message: TAG_REFUSED })
     if (!n || !sessionId) return
-    reportStorageError('Failed to save the tag', () => {
-      addSessionTag(sessionId, n, route)
-      setInputVal('')
-    })
+    if (saveMark(() => addSessionTag(sessionId, n, route), 'Failed to add the tag')) setInputVal('')
   }
 
   const handleRemove = (tagToRemove) => {
     if (!sessionId) return
-    reportStorageError('Failed to remove the tag', () => removeSessionTag(sessionId, tagToRemove, route))
+    saveMark(() => removeSessionTag(sessionId, tagToRemove, route), 'Failed to remove the tag')
   }
 
   const handleToggle = (tagToToggle) => {
@@ -2234,16 +2731,26 @@ async function openSessionSafely(route, sessionId, intent = 'in-place') {
     await openSessionForRoute(route, sessionId, intent)
   } catch (err) {
     host.notifyError?.(err, intent === 'window' ? 'Failed to open session in a new window' : 'Failed to open session')
+    return
+  }
+  // The user sees the chat now, so Navigator's unread mark goes (preview.9).
+  if (!readIdList(route, 'unread').includes(sessionId)) return
+  try {
+    await toggleSessionUnread(sessionId, true, route)
+  } catch (err) {
+    host.notifyError?.(err, 'Failed to mark the session as read')
   }
 }
 
 // A stored session (what the Navigator lists) has no runtime id until it is
 // loaded, and the gateway's per-session calls (session.title, session.history)
 // only accept runtime ids; sent a stored id they answer "session not found".
-// withStoredSession borrows the live handle when the session is already open, and
-// otherwise resumes it for the duration of `fn` and closes it again. It never closes a
-// handle that somebody else uses: resuming a session that is already live returns the
-// SAME runtime id, so closing it would end the user's open session.
+// withStoredSession borrows the live handle when the session is already open,
+// and otherwise resumes it for the duration of `fn` and closes it again. Resuming
+// a session that is already live returns the SAME runtime id, and `session.close`
+// ends it for every client. So it closes only a runtime that nobody else uses.
+// The close is necessary: while Desktop is connected the gateway keeps the runtime,
+// and then refuses to delete the chat ("cannot delete an active session").
 async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
   const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh })
   const open = (active?.sessions || []).find(row => row?.session_key === storedId)
@@ -2251,9 +2758,9 @@ async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
     try {
       return await fn(open.id)
     } catch (error) {
-      // On a shared (canonical) backend a chat can be live although this window never resumed
-      // it. Desktop then refuses an edit before it sends anything: resume it and ask once more.
-      if (!String(error?.message ?? error ?? '').includes('Session revision unavailable')) throw error
+      // On a shared (canonical) backend a chat can be live in another window although this window
+      // never resumed it. The refusal changed nothing: resume the chat and ask once more.
+      if (!needsResume(error)) throw error
     }
   }
 
@@ -2263,24 +2770,31 @@ async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
   try {
     return await fn(runtimeId)
   } finally {
-    if (!open?.id) await closeBorrowedSession(route, runtimeId)
+    try {
+      // A chat that was live before the resume belongs to another client.
+      if (!open?.id && await onlyNavigatorUses(route, storedId, runtimeId)) {
+        await requestForRoute(route, 'session.close', { session_id: runtimeId })
+      }
+    } catch {
+      // Best effort: without proof that the runtime is free it stays open, and the
+      // backend removes it after Desktop disconnects.
+    }
   }
 }
 
-// Ends a runtime that withStoredSession started, unless somebody opened the same chat in the
-// meantime. The gateway stamps a new runtime with equal `started_at` and `last_active`, and each
-// resume by a client moves `last_active`. Leaving every runtime open is not an option: it lives as
-// long as this window's connection, and Delete then answers "cannot delete an active session".
-async function closeBorrowedSession(route, runtimeId) {
-  try {
-    const active = await requestForRoute(route, 'session.active_list', {})
-    const row = (active?.sessions || []).find(item => item?.id === runtimeId)
-    // Without proof that the runtime is unused (a missing row or time), it stays open.
-    if (!Number.isFinite(row?.last_active) || !(row.last_active <= row.started_at)) return
-    await requestForRoute(route, 'session.close', { session_id: runtimeId })
-  } catch {
-    // Best effort: the backend ends the runtime when this window's connection closes.
-  }
+// Did nobody else open the chat since Navigator resumed it? The gateway sets
+// `last_active` on each attach and each prompt, but not on a title, history or
+// archive call, so in an unused runtime it is still equal to `started_at`. A chat
+// that the user has just selected in this window counts as used: its own resume can
+// still be on the way.
+async function onlyNavigatorUses(route, storedId, runtimeId) {
+  const roster = await requestForRoute(route, 'session.active_list')
+  const row = (roster?.sessions || []).find(item => item?.id === runtimeId)
+  return Boolean(row) &&
+    (text(row.status).toLowerCase() || 'idle') === 'idle' &&
+    Number.isFinite(row.last_active) &&
+    row.last_active === row.started_at &&
+    readAtom(host.state.focusedStoredSessionId) !== storedId
 }
 
 async function renameSession(session, route, title) {
@@ -2372,37 +2886,83 @@ function needsResume(error) {
 // The one archive path, for the row menu and for the bulk action. `session.archive` is the flag
 // behind Desktop's Archived chats. Never fall back to `session.set_hidden`: a hidden chat is in
 // neither list. The stored id goes first, open chat or not: a resume and close would mark the chat
-// ended, and `hermes sessions prune` selects ended chats.
-async function archiveStoredSession(sessionId, route, { fresh = true } = {}) {
-  const archive = (id, options) =>
-    requestForRoute(route, 'session.archive', { session_id: id, archived: true }, host, undefined, options)
+// ended, and `hermes sessions prune` selects ended chats. It throws; callers report. The caller's
+// running check already resolved the route fresh.
+async function archiveStoredSession(sessionId, route) {
+  const archive = id => requestForRoute(route, 'session.archive', { session_id: id, archived: true })
   try {
-    return await archive(sessionId, { fresh })
+    await archive(sessionId)
   } catch (error) {
     if (!needsResume(error)) throw error
+    await withStoredSession(route, sessionId, archive, { fresh: false })
   }
-  return withStoredSession(route, sessionId, runtimeId => archive(runtimeId), { fresh: false })
+  // The sidebar's own Archive also unpins. A failure here must not report a failed archive.
+  try {
+    await toggleSessionPin(sessionId, true, route)
+  } catch {
+    // The chat is archived; only Navigator's own pin mark stays.
+  }
 }
 
 async function archiveSession(sessionId, route) {
   try {
     clearRouteCatalogCache()
+    // As bulk Archive: a chat with a turn in flight stays where the user can see it (preview.9).
+    if (partitionBusy([sessionId], route, await rosterBusyIds(route)).skipped.length) {
+      host.notify({ kind: 'warning', message: 'This chat is still at work. Archive it when it finishes.' })
+      return
+    }
     await archiveStoredSession(sessionId, route)
     invalidateRoute(route)
+    // A gone chat must not stay ticked: a later bulk action would count and send it (preview.8).
+    deselectSessions(route, [sessionId])
     host.notify({ kind: 'success', message: 'Session archived' })
   } catch (err) {
     host.notifyError?.(err, 'Failed to archive session')
   }
 }
 
+// The one delete path, for the row menu and for the bulk action; both asked the user first. The
+// backend refuses to delete a chat that is open ("cannot delete an active session"), also when it
+// is idle. So an idle chat is closed first, as the official sidebar does. `roster` must be a
+// fresh read: a close ends a running turn. It throws; callers report.
+async function deleteStoredSession(sessionId, route, roster) {
+  if (roster.busy.has(sessionId)) throw new Error('This chat is at work now, so it was not deleted.')
+  const runtimes = roster.open.get(sessionId) || []
+  const inFocus = focusedOnRoute(focusedOwner(), route, focusAtom.get(), sessionId)
+  // Leave the chat before its runtime goes, or the window opens it again under the Delete.
+  const left = inFocus && runtimes.length > 0
+  if (left) host.navigate('/')
+  try {
+    for (const runtimeId of runtimes) {
+      // A failed close shows in the answer to the delete.
+      await requestForRoute(route, 'session.close', { session_id: runtimeId }).catch(() => {})
+    }
+    await requestForRoute(route, 'session.delete', { session_id: sessionId })
+  } catch (error) {
+    if (left) await openSessionForRoute(route, sessionId).catch(() => {})
+    throw error
+  }
+  if (inFocus && !left) host.navigate('/')
+}
+
 async function deleteSession(sessionId, route) {
   try {
-    await mutateForRoute(route, 'session.delete', { session_id: sessionId })
+    clearRouteCatalogCache()
+    const roster = await readRoster(route)
+    if (partitionBusy([sessionId], route, roster.busy).skipped.length) {
+      host.notify({ kind: 'warning', message: 'This chat is still at work. Delete it when it finishes.' })
+      return
+    }
+    await deleteStoredSession(sessionId, route, roster)
+    noteDeleted([sessionId], route)
     invalidateRoute(route)
+    deselectSessions(route, [sessionId])
+    forgetSessionMarks([sessionId], route)
     host.notify({ kind: 'success', message: 'Session deleted' })
-    const owner = focusedOwner()
-    if (focusedOnRoute(owner, route, focusAtom.get(), sessionId)) host.navigate('/')
   } catch (err) {
+    // Possibly the chat is already gone (deleted elsewhere): read the lists again.
+    invalidateRoute(route)
     host.notifyError?.(err, 'Failed to delete session')
   }
 }
@@ -2465,7 +3025,32 @@ function selectSessions(route, sessionIds) {
 }
 
 function deselectSessions(route, sessionIds) {
-  selectionAtom.set(removeFromSelection(selectionAtom.get(), route, sessionIds))
+  const state = selectionAtom.get()
+  // Ticks of another profile are not touched (removeFromSelection would re-key them away).
+  if (state?.routeKey && state.routeKey !== routeKey(route)) return
+  selectionAtom.set(removeFromSelection(state, route, sessionIds))
+}
+
+// The chats whose row is in the list now, counted per route and id (one chat can show in two
+// project cards). A filter, a saved view, "Show more" or a folded card unmounts a row but keeps
+// its tick, so the bulk bar says how many ticked chats the user cannot see (preview.9).
+const shownRowCounts = new Map()
+const shownRowsAtom = atom(0)
+let shownRowsRevision = 0
+
+function noteRowShown(key) {
+  const change = step => {
+    const next = (shownRowCounts.get(key) || 0) + step
+    if (next > 0) shownRowCounts.set(key, next)
+    else shownRowCounts.delete(key)
+    shownRowsAtom.set(++shownRowsRevision)
+  }
+  change(1)
+  return () => change(-1)
+}
+
+function hiddenSelected(ids, route) {
+  return ids.filter(id => !shownRowCounts.has(rowKey(route, id)))
 }
 
 // Sequential on purpose: one bad session must not abort the rest, and the
@@ -2485,33 +3070,54 @@ async function runBulk(ids, worker) {
 }
 
 // A session with a turn in flight must not be archived, deleted or moved out
-// from under the agent. The route's own gateway says which ones run (local and remote
-// alike); Desktop's `busyBySession` cannot, because it is keyed by runtime id. Every
-// status except `idle` counts: working, starting, or waiting for an answer.
-async function busyStoredIds(route) {
-  let reason = 'the answer has no session list'
-  try {
-    const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh: true })
-    if (Array.isArray(active?.sessions)) {
-      return new Set(active.sessions
-        .filter(row => (text(row?.status).toLowerCase() || 'idle') !== 'idle')
-        .map(row => text(row.session_key) || text(row.id)))
-    }
-  } catch (error) {
-    reason = text(error?.message ?? error)
-  }
-  throw new Error(`Navigator could not read which chats are running, so nothing was changed: ${reason}`)
+// from under the agent. Two sources: the Desktop busy map (window's machine only;
+// keyed by runtime id on a current Desktop, so it rarely matches a stored id) and,
+// since preview.8, the route's own roster read once per batch (`rosterBusy`).
+function partitionBusy(ids, route, rosterBusy = null) {
+  const busy = isLocalRoute(route) ? readAtom(host?.state?.busyBySession) || {} : {}
+  const runnable = []
+  const skipped = []
+  for (const id of ids) (busy[id] || rosterBusy?.has(id) ? skipped : runnable).push(id)
+  return { runnable, skipped }
 }
 
+// One fresh roster read of a route. `busy`: the stored ids whose turn runs. Every status except
+// `idle` counts (working, starting, waiting for an answer, and any status that a later Hermes
+// adds). `open`: the runtime ids of each open chat, by stored id. It throws when the backend
+// cannot list them: the caller then changes nothing.
+async function readRoster(route) {
+  try {
+    const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh: true })
+    if (!Array.isArray(active?.sessions)) throw new Error('the answer has no session list')
+    const busy = new Set()
+    const open = new Map()
+    for (const row of active.sessions) {
+      const key = text(row?.session_key) || text(row?.id)
+      if (!key) continue
+      if (text(row.id)) open.set(key, [...(open.get(key) || []), text(row.id)])
+      if ((text(row.status).toLowerCase() || 'idle') !== 'idle') busy.add(key)
+    }
+    return { busy, open }
+  } catch (error) {
+    throw new Error(`Navigator could not read which chats are running, so nothing was changed: ${text(error?.message ?? error)}`)
+  }
+}
+
+async function rosterBusyIds(route) {
+  return (await readRoster(route)).busy
+}
+
+// v1 sent `session.set_hidden` for a bulk archive: the chats were hidden, not archived.
+// preview.7 runs the row menu's own archive path for each chat (see archiveStoredSession).
 const BULK_ACTIONS = {
   archive: {
     verb: 'Archived',
-    // The batch already resolved the route fresh.
-    run: (id, route) => archiveStoredSession(id, route, { fresh: false })
+    run: (id, route) => archiveStoredSession(id, route)
   },
   delete: {
     verb: 'Deleted',
-    build: id => ['session.delete', { session_id: id }]
+    // The batch takes time, so an open chat is looked up again just before it is closed.
+    run: async (id, route, { roster }) => deleteStoredSession(id, route, roster.open.has(id) ? await readRoster(route) : roster)
   },
   move: {
     verb: 'Moved',
@@ -2537,24 +3143,20 @@ async function bulkMutate(action, ids, route, options = {}) {
 
   // The running check resolves the route fresh; the rest of the batch reuses the cached catalog.
   clearRouteCatalogCache()
-  const busy = await busyStoredIds(route)
-  const skipped = ids.filter(id => busy.has(id))
-  const result = await runBulk(ids.filter(id => !busy.has(id)), id => {
-    if (spec.run) return spec.run(id, route)
+  const roster = await readRoster(route)
+  const { runnable, skipped } = partitionBusy(ids, route, roster.busy)
+  const result = await runBulk(runnable, async id => {
+    if (spec.run) return spec.run(id, route, { ...options, roster })
     const [method, params] = spec.build(id, options)
     return requestForRoute(route, method, params)
   })
 
+  if (action === 'delete') noteDeleted(result.done, route)
   invalidateRoute(route)
   deselectSessions(route, result.done)
+  if (action === 'delete') forgetSessionMarks(result.done, route)
   const outcome = { action, ...result, skipped }
   host.notify(summarizeBulk(spec.verb, outcome))
-
-  if (action === 'delete' && result.done.length) {
-    const owner = focusedOwner()
-    const focusedId = focusAtom.get()
-    if (result.done.some(id => focusedOnRoute(owner, route, focusedId, id))) host.navigate('/')
-  }
   return outcome
 }
 
@@ -2635,12 +3237,11 @@ function BulkTagDialog({ open, onOpenChange, ids = [], route }) {
   const tag = normalizeTag(inputVal)
 
   const apply = (mode) => {
+    if (!tag && inputVal.trim()) host.notify({ kind: 'warning', message: TAG_REFUSED })
     if (!tag) return
-    reportStorageError('Failed to save the tags', () => {
-      host.notify(summarizeTag(tag, mode, bulkTag(ids, route, tag, mode)))
-      setInputVal('')
-      onOpenChange(false)
-    })
+    if (!saveMark(() => host.notify(summarizeTag(tag, mode, bulkTag(ids, route, tag, mode))), 'Failed to change the tags')) return
+    setInputVal('')
+    onOpenChange(false)
   }
 
   return jsx(Dialog, {
@@ -2698,6 +3299,8 @@ function BulkBar({ route }) {
   const selection = useValue(selectionAtom)
   const ids = selectionFor(selection, route)
   const count = ids.length
+  useValue(shownRowsAtom)
+  const hidden = hiddenSelected(ids, route).length
   const [working, setWorking] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [tagOpen, setTagOpen] = useState(false)
@@ -2730,7 +3333,7 @@ function BulkBar({ route }) {
     children: [
       jsx('span', {
         className: 'mr-auto text-[0.75rem] font-medium text-(--ui-text-primary) tabular-nums',
-        children: count ? `${count} selected` : 'Select sessions'
+        children: count ? `${count} selected${hidden ? ` · ${hidden} not shown` : ''}` : 'Select sessions'
       }),
       jsxs('button', {
         type: 'button', className: bulkBtn, disabled: idle, title: 'Add or remove a tag on the selected sessions',
@@ -2761,7 +3364,7 @@ function BulkBar({ route }) {
         open: deleteOpen,
         onClose: () => setDeleteOpen(false),
         title: `Delete ${count} session${count === 1 ? '' : 's'}`,
-        description: `Delete the ${count} selected session${count === 1 ? '' : 's'}? Sessions that are currently running are skipped. This action cannot be undone.`,
+        description: `Delete the ${count} selected session${count === 1 ? '' : 's'}? ${hidden ? `${hidden} of them ${hidden === 1 ? 'is' : 'are'} not shown in the list now. ` : ''}Sessions that are currently running are skipped. This action cannot be undone.`,
         confirmLabel: 'Delete',
         destructive: true,
         onConfirm: () => run(() => bulkMutate('delete', ids, route))
@@ -3215,7 +3818,7 @@ function SessionStatusIndicator({ session, route, colorOverride }) {
   })
 }
 
-function SessionRow({ session, focused, project, allProjects, route, liveStatus = null }) {
+function SessionRow({ session, focused, project, allProjects, route, liveStatus = null, asked = 0 }) {
   const owner = focusedOwner()
   const isCurrent = focused && focusedOnRoute(owner, route, focusAtom.get(), session.id)
   const tokenStr = formatTokens((session.input_tokens || 0) + (session.output_tokens || 0))
@@ -3227,14 +3830,32 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
   const [renaming, setRenaming] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
 
-  const [pinned, setPinned] = useState(() => isSessionPinned(session.id, session, route))
-  const [unread, setUnread] = useState(() => Boolean(session.unread) || readIdList(route, 'unread').includes(session.id))
-  const [colorOverride, setColorOverride] = useState(() => getSessionColorOverride(session.id, route))
+  useValue(pinsRevisionAtom)
+  const pinned = isSessionPinned(session.id, session, route)
+  const serverPinnedElsewhere = Boolean(session?.pinned === true && !isActiveRoute(route))
+  // Read on every render under the marks revision (bumped by a change here, in another row of
+  // the same chat, or by another window's storage event). A useState copy went stale (preview.8).
+  // No backend row carries `unread`; the mark is Navigator's own.
+  const unread = readIdList(route, 'unread').includes(session.id)
+  const colorOverride = getSessionColorOverride(session.id, route)
+
+  // v2: the all-agents list passes no project list, so the row reads its own agent's
+  // projects, and only when you open "Move to project" (no read just to show the list).
+  const [moveMenuOpen, setMoveMenuOpen] = useState(false)
+  const hasCallerProjects = Boolean(allProjects && allProjects.length)
+  const ownProjectsQuery = useQuery({
+    queryKey: queryKey('projects-list', route),
+    queryFn: () => fetchProjectList(route),
+    enabled: Boolean(route && moveMenuOpen && !hasCallerProjects),
+    staleTime: 60000
+  })
+  const moveProjects = hasCallerProjects ? allProjects : (ownProjectsQuery.data?.projects || [])
+  const moveProjectsLoading = !hasCallerProjects && moveMenuOpen && ownProjectsQuery.status === 'pending'
 
   // Find target projects for "Move to project"
   const currentProjectId = project?.id
   const currentCwd = session.cwd || (project?.path || project?.repos?.find(r => r.path)?.path || '').trim()
-  const targetProjects = (allProjects || []).filter((p) => {
+  const targetProjects = (moveProjects || []).filter((p) => {
     if (p.isNoProject) return false
     if (currentProjectId && p.id === currentProjectId) return false
     const rootPath = (p.path || p.repos?.find(r => r.path)?.path || '').trim()
@@ -3262,7 +3883,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
   }
 
   const onWindowMachine = isWindowMachineRoute(route)
-  const busyMap = useValue(host?.state?.busyBySession) || {}
+  const busyMap = useValue(host?.state?.busyBySession || noBusyMapAtom) || {}
   // Hooks must run on every render: read the focused busy flag unconditionally.
   const focusedBusy = useValue(host?.state?.busy || idleBusyAtom)
   // Desktop keys busyBySession by RUNTIME id and a row holds the STORED id, so on a
@@ -3285,6 +3906,9 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
   useValue(tagsRevisionAtom)
   const sessionTags = session.id ? getSessionTags(session.id, route) : []
 
+  const shownKey = selectMode ? rowKey(route, session.id) : ''
+  useEffect(() => (shownKey ? noteRowShown(shownKey) : undefined), [shownKey])
+
   const rowButton = jsxs('button', {
     type: 'button',
     className: (isCurrent ? rowBtnActive : rowBtn) + (selected ? ' bg-(--ui-accent)/10' : ''),
@@ -3293,7 +3917,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
       if (selectMode) toggleSessionSelected(route, session.id)
       else void openSessionSafely(route, session.id)
     },
-    title: session.title || session.preview || session.id,
+    title: unread ? `Unread · ${session.title || session.preview || session.id}` : (session.title || session.preview || session.id),
     children: [
       isBusy ? jsx('span', { 'aria-hidden': 'true', className: 'arc-border arc-row' }) : null,
       selectMode ? jsx(SelectBox, {
@@ -3302,12 +3926,37 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
         onToggle: () => toggleSessionSelected(route, session.id)
       }) : null,
       jsx(SessionStatusIndicator, { session, route, colorOverride }),
+      // The official dot paints only Desktop's own colour store, and only for an idle chat; this
+      // bar shows Navigator's colour on every row of the window's machine (preview.8). A row on
+      // another machine shows it in its own dot instead.
+      colorOverride && isWindowMachineRoute(route) ? jsx('span', {
+        'data-session-color': colorOverride,
+        'aria-hidden': 'true',
+        className: 'shrink-0',
+        style: { display: 'inline-block', width: 3, height: 12, borderRadius: 2, backgroundColor: colorOverride }
+      }) : null,
       shouldShowProfileBadge(sessionProfile) ? jsx(ProfileGlyph, { name: sessionProfile }) : null,
+      pinned ? jsx('span', {
+        'data-pinned-indicator': 'true',
+        className: 'shrink-0 text-(--ui-text-quaternary)',
+        title: 'Pinned chat',
+        'aria-label': 'Pinned',
+        children: jsx(Codicon, { name: 'pin', size: '0.75rem' })
+      }) : null,
       jsx('span', {
         className: 'min-w-0 flex-1 truncate text-left',
+        // Navigator's unread mark: a bold title, as a mail list shows it (preview.8; v1 stored the
+        // mark and showed nothing).
+        ...(unread ? { 'data-unread': 'true', 'aria-label': `Unread: ${session.title || session.preview || session.id}`, style: { fontWeight: 600 } } : {}),
         children: session.title || session.preview || session.id
       }),
       jsx(SessionStatusIcons, { liveStatus }),
+      asked > 0 ? jsx('span', {
+        className: 'shrink-0 text-[0.6875rem] tabular-nums',
+        title: `${asked} question${asked === 1 ? '' : 's'} in this chat wait on you (Decisions tab)`,
+        'aria-label': `${asked} waiting question${asked === 1 ? '' : 's'}`,
+        children: asked > 1 ? `❓${asked}` : '❓'
+      }) : null,
       sessionTags.length > 0 ? jsx(SessionTagBadges, {
         tags: sessionTags,
         maxVisible: 2,
@@ -3334,6 +3983,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
           jsxs(ContextMenuContent, {
             className: 'w-48',
             children: [
+              // The full v1 row menu, restored in preview.7.
               // 1. New window
               jsxs(ContextMenuItem, {
                 onSelect: () => {
@@ -3345,7 +3995,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                   jsx('span', { children: 'New window' })
                 ]
               }),
-              // 2. Rename...
+              // 2. Rename…
               jsxs(ContextMenuItem, {
                 onSelect: () => {
                   haptic?.('selection')
@@ -3357,24 +4007,33 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                   jsx('span', { children: 'Rename…' })
                 ]
               }),
-              // 3. Pin / Unpin
               jsxs(ContextMenuItem, {
-                onSelect: async () => {
+                disabled: serverPinnedElsewhere,
+                title: serverPinnedElsewhere
+                  ? `Pinned on ${sessionProfile}; switch to that agent to unpin it`
+                  : undefined,
+                onSelect: () => {
+                  if (serverPinnedElsewhere) return
                   haptic?.('selection')
-                  try {
-                    const next = await toggleSessionPin(session.id, pinned, route)
-                    setPinned(next)
-                    host.notify({
-                      kind: 'info',
-                      message: next ? 'Pinned in Navigator' : 'Unpinned in Navigator'
-                    })
-                  } catch (err) {
-                    host.notifyError?.(err, 'Failed to update Navigator pin')
-                  }
+                  void toggleSessionPin(session.id, pinned, route).then(
+                    (next) => {
+                      host.notify({
+                        kind: 'info',
+                        message: next ? 'Pinned chat' : 'Unpinned chat'
+                      })
+                    },
+                    (err) => {
+                      host.notifyError?.(err, 'Failed to update pin')
+                    }
+                  )
                 },
                 children: [
                   jsx(Codicon, { name: 'pin', size: '0.875rem' }),
-                  jsx('span', { children: pinned ? 'Unpin' : 'Pin' })
+                  jsx('span', {
+                    children: serverPinnedElsewhere
+                      ? `Unpin (switch to ${sessionProfile})`
+                      : pinned ? 'Unpin' : 'Pin'
+                  })
                 ]
               }),
               // 4. Mark as unread / Mark as read
@@ -3383,7 +4042,6 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                   haptic?.('selection')
                   try {
                     const next = await toggleSessionUnread(session.id, unread, route)
-                    setUnread(next)
                     host.notify({
                       kind: 'info',
                       message: next ? 'Marked unread in Navigator' : 'Marked read in Navigator'
@@ -3413,10 +4071,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                       clearLabel: 'No color',
                       onChange: (color) => {
                         haptic?.('selection')
-                        reportStorageError('Failed to save the colour', () => {
-                          setSessionColorOverride(session.id, color, route)
-                          setColorOverride(color)
-                        })
+                        saveMark(() => setSessionColorOverride(session.id, color, route), 'Failed to change the colour')
                       },
                       swatches: PROFILE_SWATCHES,
                       value: colorOverride
@@ -3456,7 +4111,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                   jsx('span', { children: `New session in ${project.label || project.name || project.id}` })
                 ]
               }) : null,
-              // Chooser-path: New session (choose location)… (always available)
+              // Chooser-path: New session (choose location)… (always available, on the row's own agent)
               jsxs(ContextMenuItem, {
                 onSelect: () => openWhereDialog(route),
                 children: [
@@ -3480,8 +4135,9 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                   jsx('span', { children: 'Export' })
                 ]
               }),
-              // 9. Move to project
+              // 9. Move to project (v2: reads the row's own agent's projects only when the submenu opens)
               jsxs(ContextMenuSub, {
+                onOpenChange: setMoveMenuOpen,
                 children: [
                   jsxs(ContextMenuSubTrigger, {
                     children: [
@@ -3490,15 +4146,19 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
                     ]
                   }),
                   jsx(ContextMenuSubContent, {
-                    children: targetProjects.length === 0
-                      ? jsx(ContextMenuItem, { disabled: true, children: 'No other projects' })
-                      : targetProjects.map(proj =>
-                          jsx(ContextMenuItem, {
-                            key: proj.id,
-                            onSelect: () => void moveSessionToProject(session.id, proj, route),
-                            children: proj.label || proj.name || proj.id
-                          })
-                        )
+                    children: moveProjectsLoading
+                      ? jsx(ContextMenuItem, { disabled: true, children: 'Loading projects…' })
+                      : ownProjectsQuery.status === 'error' && !hasCallerProjects
+                        ? jsx(ContextMenuItem, { disabled: true, children: 'Couldn’t load projects' })
+                        : targetProjects.length === 0
+                          ? jsx(ContextMenuItem, { disabled: true, children: 'No other projects' })
+                          : targetProjects.map(proj =>
+                              jsx(ContextMenuItem, {
+                                key: proj.id,
+                                onSelect: () => void moveSessionToProject(session.id, proj, route),
+                                children: proj.label || proj.name || proj.id
+                              })
+                            )
                   })
                 ]
               }),
@@ -3608,7 +4268,7 @@ function ShowMoreButton({ total, shown, onMore }) {
   })
 }
 
-function SessionBrowser({ route, liveActivity = null }) {
+function SessionBrowser({ route, liveActivity = null, askedSessions = null, askedAgent = restAgent() }) {
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
   useValue(tagsRevisionAtom)
   const q = useValue(queryAtom).trim()
@@ -3638,7 +4298,11 @@ function SessionBrowser({ route, liveActivity = null }) {
       })
   )
   const selectedIds = new Set(selectionFor(selection, route))
-  const visibleSelectedCount = filtered.filter(s => selectedIds.has(s.id)).length
+  // Select-all acts on the rows that show. Rows behind "Show more" are not ticked: a bulk
+  // Delete must never reach a chat the user did not see (preview.8; v1 ticked every row).
+  const shownRows = filtered.slice(0, shown)
+  const visibleSelectedCount = shownRows.filter(s => selectedIds.has(s.id)).length
+  const allShownSelected = shownRows.length > 0 && visibleSelectedCount === shownRows.length
 
   return jsxs('div', {
     className: 'flex min-h-0 flex-1 flex-col overflow-hidden',
@@ -3647,11 +4311,11 @@ function SessionBrowser({ route, liveActivity = null }) {
       jsxs('div', {
         className: `${hintStyle} flex items-center gap-2 px-3 py-1`,
         children: [
-          selection?.active && filtered.length ? jsx(SelectBox, {
-            checked: visibleSelectedCount === filtered.length,
-            indeterminate: visibleSelectedCount > 0 && visibleSelectedCount < filtered.length,
-            label: 'Select all visible sessions',
-            onToggle: () => (visibleSelectedCount === filtered.length ? deselectSessions : selectSessions)(route, filtered.map(s => s.id))
+          selection?.active && shownRows.length ? jsx(SelectBox, {
+            checked: allShownSelected,
+            indeterminate: visibleSelectedCount > 0 && !allShownSelected,
+            label: 'Select all shown sessions',
+            onToggle: () => (allShownSelected ? deselectSessions : selectSessions)(route, shownRows.map(s => s.id))
           }) : null,
           jsx('span', {
             children: listQuery.status === 'pending'
@@ -3662,15 +4326,25 @@ function SessionBrowser({ route, liveActivity = null }) {
           })
         ]
       }),
+      // The read stops at SESSIONS_LIMIT chats per profile; say so, as All agents does (preview.8).
+      listQuery.status === 'success' && rawSessions.length >= SESSIONS_LIMIT
+        ? jsx('div', {
+            className: `${hintStyle} px-3 pb-1`,
+            role: 'status',
+            'data-cap-note': 'true',
+            children: `Reads the ${SESSIONS_LIMIT} most recent chats of this profile; older chats are not listed here.`
+          })
+        : null,
       jsx('div', {
         className: 'min-h-0 flex-1 overflow-y-auto px-1.5 pb-3',
         children: [
-          ...filtered.slice(0, shown).map((s) =>
+          ...shownRows.map((s) =>
             jsx(SessionRow, {
               session: s,
               focused: s.id === currentId,
               allProjects,
               route,
+              asked: askedCount(askedSessions, askedAgent, route, s.id),
               liveStatus: liveStatusForRow(liveActivity, route, s.id)
             }, rowKey(route, s.id))
           ),
@@ -3685,24 +4359,46 @@ function SessionBrowser({ route, liveActivity = null }) {
 
 const ALL_RECENT_KEY = [ID, 'all-recent']
 
+let allRecentTimer = null
+let allRecentReadAt = 0
+
+// One read shortly after a chat turn, at most one each gap; a turn inside the gap gets the trailing read.
+function refreshAllRecentSoon() {
+  if (allRecentTimer) return
+  const wait = Math.max(1000, allRecentReadAt + ALL_RECENT_EVENT_GAP_MS - Date.now())
+  allRecentTimer = setTimeout(() => {
+    allRecentTimer = null
+    allRecentReadAt = Date.now()
+    void queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
+  }, wait)
+}
+
 function refreshAllRecent() {
+  agentRecent.clear()
   queryClient.invalidateQueries({ queryKey: ALL_RECENT_KEY })
   queryClient.invalidateQueries({ queryKey: LIVE_ACTIVITY_PREFIX })
 }
 
-function describeAllRecentNotes({ errors = [], capped = [], unroutable = 0 } = {}) {
+function describeAllRecentNotes({ errors = [], capped = [], uncovered = [], trimmed = false, unroutable = 0 } = {}) {
   const notes = []
   for (const failure of errors) notes.push(`Couldn’t read ${failure.connectionId}: ${failure.message}`)
   if (capped.length) {
     notes.push('Reads the 500 newest-created chats per machine; a chat created earlier and resumed today may be missing.')
   }
+  if (uncovered.length) {
+    const names = uncovered.length > 5 ? `${uncovered.slice(0, 5).join(', ')} and ${uncovered.length - 5} more agents` : uncovered.join(', ')
+    notes.push(`A chat created long ago and resumed today may be missing for: ${names}.`)
+  }
+  if (trimmed) notes.push('Shows the 500 most recently active chats of an agent; older ones are not listed.')
   if (unroutable) notes.push(`${unroutable} chat${unroutable === 1 ? '' : 's'} from an agent Navigator cannot reach ${unroutable === 1 ? 'is' : 'are'} not shown.`)
   return notes
 }
 
-function AllRecentBrowser({ routes, liveActivity = null }) {
+/** `catalog`: { status, error } of the machine list that `routes` come from. */
+function AllRecentBrowser({ routes, catalog = null, liveActivity = null, askedSessions = null, askedAgent = restAgent(), askedOnly = false, pinnedOnly = false }) {
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
   useValue(tagsRevisionAtom)
+  useValue(pinsRevisionAtom)
   const q = useValue(queryAtom).trim()
   const currentId = useValue(focusAtom)
   const catalogKey = normalizeRoutes(routes).map(routeKey).sort().join('|')
@@ -3711,19 +4407,32 @@ function AllRecentBrowser({ routes, liveActivity = null }) {
     queryKey: [...ALL_RECENT_KEY, catalogKey],
     queryFn: () => fetchAllRecent(routes),
     enabled: Boolean(catalogKey),
-    staleTime: ALL_RECENT_STALE_MS
+    staleTime: ALL_RECENT_STALE_MS,
+    refetchInterval: ALL_RECENT_POLL_MS,
+    refetchOnWindowFocus: true
   })
 
   const tagMaps = new Map()
   const tagsFor = (route, id) => {
-    const key = routeKey(route)
-    if (!tagMaps.has(key)) tagMaps.set(key, tagsMapFor(route))
-    return tagMaps.get(key)[id] || []
+    const mapKey = routeKey(route)
+    if (!tagMaps.has(mapKey)) tagMaps.set(mapKey, tagsMapFor(route))
+    return tagMaps.get(mapKey)[id] || []
   }
   const rows = (recentQuery.data?.rows ?? []).filter(({ session, route }) =>
-    matchesSessionFilter(session, q, tagsFor(route, session.id))
+    (!pinnedOnly || isSessionPinned(session.id, session, route)) &&
+    matchesSessionFilter(session, q, tagsFor(route, session.id)) &&
+    (!askedOnly || askedCount(askedSessions, askedAgent, route, session.id) > 0)
   )
   const notes = recentQuery.data ? describeAllRecentNotes(recentQuery.data) : []
+  const catalogError = catalog?.status === 'error' ? text(catalog.error) || 'the read failed' : ''
+  if (catalogKey && catalogError) notes.unshift(`Couldn’t read the list of machines again: ${catalogError}`)
+  const countLabel = pinnedOnly
+    ? `${rows.length} pinned chat${rows.length === 1 ? '' : 's'} · all agents`
+    : `${rows.length} recent chat${rows.length === 1 ? '' : 's'} · all agents`
+  const pinnedEmpty = pinnedOnly && recentQuery.status === 'success' && rows.length === 0
+  const pinnedEmptyText = (q || askedOnly)
+    ? 'No pinned chats match this filter.'
+    : 'No pinned chats yet. Pin a chat from the sidebar or row menu, or turn off Pinned to show all chats.'
 
   return jsxs('div', {
     className: 'flex min-h-0 flex-1 flex-col overflow-hidden',
@@ -3731,30 +4440,33 @@ function AllRecentBrowser({ routes, liveActivity = null }) {
       jsx('div', {
         className: `${hintStyle} px-3 py-1`,
         children: !catalogKey
-          ? 'Loading agents…'
+          ? (catalogError ? `Couldn’t load the agents: ${catalogError.replace(/\.$/, '')}. Try refresh.` : 'Loading agents…')
           : recentQuery.status === 'pending'
             ? 'Loading recent chats…'
             : recentQuery.status === 'error'
               ? text(recentQuery.error?.message) || 'Couldn’t load recent chats. Try refresh.'
-              : `${rows.length} recent chat${rows.length === 1 ? '' : 's'} · all agents`
+              : countLabel
       }),
       notes.length
         ? jsx('div', { className: `${hintStyle} px-3 pb-1`, role: 'status', children: notes.join(' ') })
         : null,
       jsx('div', {
         className: 'min-h-0 flex-1 overflow-y-auto px-1.5 pb-3',
-        children: [
-          ...rows.slice(0, shown).map(({ session, route }) =>
-            jsx(SessionRow, {
-              session,
-              focused: session.id === currentId,
-              allProjects: [],
-              route,
-              liveStatus: liveStatusForRow(liveActivity, route, session.id)
-            }, rowKey(route, session.id))
-          ),
-          jsx(ShowMoreButton, { total: rows.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
-        ]
+        children: pinnedEmpty
+          ? jsx('div', { className: `${hintStyle} px-2 py-4`, children: pinnedEmptyText })
+          : [
+              ...rows.slice(0, shown).map(({ session, route }) =>
+                jsx(SessionRow, {
+                  session,
+                  focused: session.id === currentId,
+                  allProjects: [],
+                  route,
+                  asked: askedCount(askedSessions, askedAgent, route, session.id),
+                  liveStatus: liveStatusForRow(liveActivity, route, session.id)
+                }, rowKey(route, session.id))
+              ),
+              jsx(ShowMoreButton, { total: rows.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
+            ]
       })
     ]
   })
@@ -3775,27 +4487,35 @@ function extractSessionsFromProjectTree(project) {
   return rows
 }
 
-function ProjectCard({ project, allProjects, currentId, filterQuery, route, liveActivity = null }) {
+const FULL_PROJECT_POLL_MS = 60 * 1000
+
+function ProjectCard({ project, allProjects, currentId, filterQuery, route, liveActivity = null, askedSessions = null, askedAgent = restAgent() }) {
   const [expanded, setExpanded] = useState(true)
   const [loadAll, setLoadAll] = useState(false)
   const [shown, setShown] = useState(ROW_PAGE_SIZE)
 
   const preview = project.previewSessions ?? []
   const totalCount = Number(project.sessionCount ?? preview.length)
+  const projectLabel = project.isNoProject ? 'Home' : (project.label || project.name || project.id)
 
-  // Full session fetch when requested or if totalCount > preview.length
+  // Full session fetch when requested or if totalCount > preview.length. It reads again while the
+  // card is open; one read can hold 2,000 chats, so less often than the project list.
+  const fullKey = queryKey('project-sessions', route, [project.id])
   const fullQuery = useQuery({
-    queryKey: queryKey('project-sessions', route, [project.id]),
+    queryKey: fullKey,
     queryFn: () => requestForRoute(route, 'projects.project_sessions', {
       project_id: project.id,
       session_limit: PROJECT_SESSION_LIMIT
     }),
-    enabled: Boolean(route) && loadAll,
+    enabled: Boolean(route) && loadAll && expanded,
+    refetchInterval: FULL_PROJECT_POLL_MS,
     staleTime: 10000
   })
+  const fullFailed = loadAll && fullQuery.status === 'error'
 
-  let sessions = loadAll
-    ? extractSessionsFromProjectTree(fullQuery.data?.project)
+  // The full list comes grouped by branch. Without it (a failed read), the first chats stay.
+  let sessions = loadAll && fullQuery.data
+    ? orderByRecency(extractSessionsFromProjectTree(fullQuery.data.project))
     : preview
 
   const tagsMap = tagsMapFor(route)
@@ -3803,14 +4523,14 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
   if (filterQuery) {
     sessions = sessions.filter((s) => {
       const sTags = tagsMap[s.id] || []
-      return matchesSessionFilter(s, filterQuery, sTags)
+      return matchesSessionFilter(s, filterQuery, sTags, undefined, projectLabel)
     })
   }
 
   const hasTruncated = !loadAll && totalCount > preview.length
 
   const onWindowMachine = isWindowMachineRoute(route)
-  const busyMap = useValue(host?.state?.busyBySession) || {}
+  const busyMap = useValue(host?.state?.busyBySession || noBusyMapAtom) || {}
   const activeCount = (sessions || []).filter(s => {
     if (!s?.id) return false
     const live = liveStatusForRow(liveActivity, route, s.id)
@@ -3818,12 +4538,15 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
     return Boolean(onWindowMachine && busyMap[s.id])
   }).length
 
-  const projectLabel = project.isNoProject ? 'Home' : (project.label || project.name || project.id)
   const projectCwd = resolveProjectCwd(project)
 
   const selection = useValue(selectionAtom)
   const selectedIds = new Set(selectionFor(selection, route))
-  const visibleSelectedCount = (sessions || []).filter(s => s?.id && selectedIds.has(s.id)).length
+  // Select-all acts on the rows that show (see SessionBrowser): not the rows behind "Show more",
+  // and not the chats that "Show all" has not loaded yet. A folded card shows no rows, so none.
+  const shownRows = expanded ? (sessions || []).slice(0, shown).filter(s => s?.id) : []
+  const visibleSelectedCount = shownRows.filter(s => selectedIds.has(s.id)).length
+  const allShownSelected = shownRows.length > 0 && visibleSelectedCount === shownRows.length
 
   const headerRow = jsxs('div', {
     className: 'flex w-full items-center gap-1.5 px-2 py-1 cursor-pointer select-none rounded hover:bg-(--chrome-action-hover)',
@@ -3837,11 +4560,11 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
           glyph: expanded ? '▼' : '▶'
         })
       }),
-      selection?.active && sessions.length ? jsx(SelectBox, {
-        checked: visibleSelectedCount === sessions.length,
-        indeterminate: visibleSelectedCount > 0 && visibleSelectedCount < sessions.length,
-        label: `Select all sessions in ${projectLabel}`,
-        onToggle: () => (visibleSelectedCount === sessions.length ? deselectSessions : selectSessions)(route, sessions.map(s => s.id))
+      selection?.active && shownRows.length ? jsx(SelectBox, {
+        checked: allShownSelected,
+        indeterminate: visibleSelectedCount > 0 && !allShownSelected,
+        label: `Select the shown sessions in ${projectLabel}`,
+        onToggle: () => (allShownSelected ? deselectSessions : selectSessions)(route, shownRows.map(s => s.id))
       }) : null,
       project.color
         ? jsx('span', {
@@ -3952,6 +4675,19 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
       expanded ? jsxs('div', {
         className: 'mt-1 flex flex-col',
         children: [
+          fullFailed ? jsxs('div', {
+            className: `${hintStyle} flex items-center gap-2 px-2 py-1`,
+            role: 'alert',
+            children: [
+              jsx('span', { children: describeBrowseError(fullQuery.error, route, `all sessions of ${projectLabel}`) }),
+              jsx('button', {
+                type: 'button',
+                className: 'shrink-0 underline hover:text-foreground',
+                onClick: () => void queryClient.invalidateQueries({ queryKey: fullKey }),
+                children: 'Try again'
+              })
+            ]
+          }) : null,
           jsx('div', {
             className: 'max-h-72 min-h-0 overflow-y-auto pl-2 pr-1 space-y-0.5',
             children: loadAll && fullQuery.status === 'pending'
@@ -3966,6 +4702,7 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
                         project,
                         allProjects,
                         route,
+                        asked: askedCount(askedSessions, askedAgent, route, s.id),
                         liveStatus: liveStatusForRow(liveActivity, route, s.id)
                       }, `${project.id}/${rowKey(route, s.id)}`)
                     ),
@@ -3984,7 +4721,7 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
   })
 }
 
-function ProjectBrowser({ route, liveActivity = null }) {
+function ProjectBrowser({ route, liveActivity = null, askedSessions = null, askedAgent = restAgent() }) {
   useValue(tagsRevisionAtom)
   const q = useValue(queryAtom).trim()
   const currentId = useValue(focusAtom)
@@ -4001,13 +4738,11 @@ function ProjectBrowser({ route, liveActivity = null }) {
     return jsx('div', { className: `${hintStyle} p-3`, children: 'Loading project catalog…' })
   }
 
-  if (treeQuery.status === 'error') {
-    return jsx('div', {
-      className: `${hintStyle} p-3`,
-      role: 'alert',
-      children: describeBrowseError(treeQuery.error, route, 'projects')
-    })
-  }
+  const failure = treeQuery.status === 'error'
+    ? jsx('div', { className: `${hintStyle} p-3`, role: 'alert', children: describeBrowseError(treeQuery.error, route, 'projects') })
+    : null
+  // A later read that fails keeps the projects that are already here.
+  if (failure && !treeQuery.data) return failure
 
   const projects = [...(treeQuery.data?.projects ?? [])]
     .sort((a, b) => {
@@ -4017,7 +4752,7 @@ function ProjectBrowser({ route, liveActivity = null }) {
       return (b.lastActive ?? 0) - (a.lastActive ?? 0)
     })
 
-  if (projects.length === 0) {
+  if (projects.length === 0 && !failure) {
     return jsx('div', { className: `${hintStyle} p-3`, children: 'No projects registered on this profile.' })
   }
 
@@ -4025,10 +4760,11 @@ function ProjectBrowser({ route, liveActivity = null }) {
     className: 'flex min-h-0 flex-1 flex-col overflow-hidden',
     children: [
       jsx(TagFilterBar, { route, className: 'px-2 pb-1 border-b border-(--ui-stroke-secondary)' }),
+      failure,
       jsx('div', {
         className: 'min-h-0 flex-1 overflow-y-auto px-2 py-1.5',
         children: projects.map((p) =>
-          jsx(ProjectCard, { project: p, allProjects: projects, currentId, filterQuery: q, route, liveActivity }, `${routeKey(route)}/${p.id}`)
+          jsx(ProjectCard, { project: p, allProjects: projects, currentId, filterQuery: q, route, liveActivity, askedSessions, askedAgent }, `${routeKey(route)}/${p.id}`)
         )
       })
     ]
@@ -4042,6 +4778,8 @@ function useRouteCatalog(connectionId, profile) {
   const [status, setStatus] = useState('loading')
   const [error, setError] = useState('')
   const generation = useRef(0)
+  const lastRoutes = useRef(routes)
+  lastRoutes.current = routes
 
   const refresh = async () => {
     const requestGeneration = ++generation.current
@@ -4065,11 +4803,12 @@ function useRouteCatalog(connectionId, profile) {
       return next
     } catch (reason) {
       if (requestGeneration !== generation.current) return []
-      setRoutes([])
+      // The read failed, so nothing is known about the machines: keep the last list and say so.
+      // Each request still resolves its own route before it is sent.
       setStatus('error')
       setError(reason?.message || 'Profile routes are unavailable.')
-      browseStateAtom.set(reconcileBrowseState(browseStateAtom.get(), [], connectionId, profile))
-      return []
+      browseStateAtom.set(reconcileBrowseState(browseStateAtom.get(), lastRoutes.current, connectionId, profile))
+      return lastRoutes.current
     }
   }
 
@@ -4135,10 +4874,10 @@ function ProfileSelector({ catalog, activeRoute }) {
       browse.unavailable
         ? jsx('div', {
             className: `${hintStyle} mt-1`,
-            children: `The selected profile (${routeLabel(browse.unavailable, duplicates)}) is no longer available. Choose another profile.`
+            children: `The selected profile (${routeLabel(browse.unavailable, duplicates)}) is not available now. Press refresh when its machine is back, or choose another profile.`
           })
-        : catalog.status === 'legacy'
-          ? jsx('div', { className: `${hintStyle} mt-1`, children: catalog.error })
+        : catalog.status === 'legacy' || (catalog.status === 'error' && catalog.routes.length)
+          ? jsx('div', { className: `${hintStyle} mt-1`, role: 'status', children: catalog.error })
           : null
     ]
   })
@@ -4158,8 +4897,994 @@ function closeNavigatorPage() {
   host.navigate('/')
 }
 
+// ── Decisions (Pad today, Navigator's own engine after the switch) ───────────
+//
+// Two sources, picked once per load (and on Refresh) from the answer of ctx.rest('/health'):
+// - `engine_active: true`: Navigator's own engine runs. Read /engine/decisions and
+//   draft `... from Navigator [ID]` markers.
+// - any other answer: Pad (`ha-pad`) runs the engine. Read /decisions (Pad's files,
+//   read-only) and draft `... from Scratchpad [ID]`, the only form Pad's hook records.
+//   This is the preview.4 path, unchanged.
+// A /health that fails is no answer: that one read uses the Pad path, and the next poll asks again.
+// A button only puts a message in that chat's message box; the user reads it and
+// sends it. Nothing is sent for them.
+
+const DECISIONS_KEY = [ID, 'decisions']
+const ENGINE_HEALTH_KEY = [ID, 'engine-health']
+const NOTES_KEY = [ID, 'engine-notes']
+const SETTINGS_KEY = [ID, 'engine-settings']
+const DECISIONS_POLL_MS = 30 * 1000
+const PAD_CHANGED_EVENT = 'plugin.ha-pad.changed'
+const ENGINE_CHANGED_EVENT = `plugin.${ID}.decisions-changed`
+const DECISION_MARKS = ['❓', '⏳']
+const navTabAtom = atom('chats')
+const askedOnlyAtom = atom(false)
+let pluginRest = null
+
+// `ctx.rest` goes to the agent of the chat in focus (Desktop: store/focused-agent.ts), and Desktop
+// picks it at the moment of the call. So everything that the server half answers belongs to one
+// agent: each cache key names it, and each call checks it again just before it is sent. Without
+// that, the tabs could show the notes of one agent and change those of another.
+const noStateAtom = atom(null)
+
+/** The agent that ctx.rest reaches now. `resolved: false`: Desktop cannot tell whose chat is in focus and uses the window's agent. */
+function restAgent() {
+  const focused = focusedOwner()
+  const owner = focused || activeOwner()
+  return { connectionId: text(owner?.connectionId), profile: text(owner?.profile), resolved: Boolean(focused) }
+}
+/** restAgent for a component: it renders again when the focus moves to a chat of another agent. */
+function useRestAgent() {
+  for (const state of [host.state.focusedSessionOwner, host.state.connectionId, host.state.profile]) useValue(state || noStateAtom)
+  return restAgent()
+}
+const agentKey = agent => [agent.connectionId, agent.profile, agent.resolved ? 'chat' : 'window']
+const sameAgent = (a, b) => agentKey(a).join('\u0000') === agentKey(b).join('\u0000')
+
+/** Is `route` that agent? A legacy route is the window's own agent and names no connection. */
+function agentOwnsRoute(agent, route) {
+  const normalized = normalizeRoute(route)
+  if (!normalized || normalized.profile !== agent?.profile) return false
+  return isLegacyRoute(normalized) || normalized.connectionId === (agent.connectionId || windowConnectionId())
+}
+
+/** How many questions of that chat wait on the user. The list is of one agent; the same chat id can exist on another. */
+function askedCount(askedSessions, agent, route, sessionId) {
+  return (agentOwnsRoute(agent, route) && askedSessions?.[sessionId]) || 0
+}
+
+const AGENT_MOVED = 'The chat in focus belongs to another agent now, so nothing was sent. Look at the tab again, then repeat the action.'
+
+/** The only door to ctx.rest for what belongs to one agent. Nothing may wait between the check and the call. */
+function agentRest(agent, path, opts) {
+  if (!pluginRest) throw new Error('Navigator’s server half is not reachable')
+  if (!sameAgent(agent, restAgent())) throw new Error(AGENT_MOVED)
+  return pluginRest(path, opts)
+}
+
+// agent -> { promise, source, blockedBy }. `source` is set once /health has answered.
+const decisionSources = new Map()
+const knownSource = agent => decisionSources.get(agentKey(agent).join('\u0000'))?.source ?? null
+
+/** 'engine' only when /health says the own engine runs; a failure is 'pad' until the next call. Never throws. */
+function decisionSource(agent = restAgent()) {
+  const key = agentKey(agent).join('\u0000')
+  const known = decisionSources.get(key)
+  if (known) return known.promise
+  const entry = { promise: null, source: null }
+  decisionSources.set(key, entry)
+  entry.promise = (async () => {
+    try {
+      const health = await agentRest(agent, '/health')
+      if (health && typeof health === 'object') {
+        entry.blockedBy = health.blocked_by
+        return (entry.source = health.engine_active === true ? 'engine' : 'pad')
+      }
+    } catch {
+      // no answer
+    }
+    if (decisionSources.get(key) === entry) decisionSources.delete(key)
+    return 'pad'
+  })()
+  return entry.promise
+}
+/** The 2.0.0 preview has an engine of its own on the same store. While it is enabled, this one stays off and shows only Pad's files. */
+const previewBlocks = agent => decisionSources.get(agentKey(agent).join('\u0000'))?.blockedBy === PREVIEW_ID
+const PREVIEW_ON_TEXT =
+  'The 2.0.0 preview of Navigator is still on, so your questions and notes do not show here. They are not lost. ' +
+  `Disable the preview: open Capabilities, Plugins, and switch “${PREVIEW_ID}” off. Then restart Hermes and press Refresh here.`
+function resetDecisionSource() {
+  decisionSources.clear()
+}
+/** The engine payload says so (`source: "engine"`); Pad's payload has no source. */
+const sourceOf = data => (data?.source === 'engine' ? 'engine' : 'pad')
+const markerName = source => (source === 'engine' ? 'Navigator' : 'Scratchpad')
+
+/** The question without Pad's ❓ / ⏳ prefix. */
+function decisionText(text) {
+  let out = text || ''
+  for (const mark of DECISION_MARKS) if (out.startsWith(mark)) out = out.slice(mark.length).trimStart()
+  return out
+}
+// The marker names the source that will record the click: Pad's hook reads only
+// "from Scratchpad"; the own engine reads "from Navigator" (and the old form too).
+function decisionAnswerMessage(item, choice, source) {
+  return `Answer from ${markerName(source)} [${item.id}]: ${choice} (re: ${decisionText(item.text)})`
+}
+function decisionOtherDraft(item, source) {
+  return `Answer from ${markerName(source)} [${item.id}]: `
+}
+function decisionApprovalMessage(item, source) {
+  return `Approved from ${markerName(source)} [${item.id}]: go ahead with the step that timed out: ${decisionText(item.text)}`
+}
+function decisionContinueMessage(item, source) {
+  return (
+    `Continue from ${markerName(source)} [${item.id}]: remind me why this matters and what it holds up, ` +
+    `give me the options with your pick, then carry on once I answer. (re: ${decisionText(item.text)})`
+  )
+}
+/** The agent's pick first, then the other choices. */
+function decisionChoices(item) {
+  const choices = Array.isArray(item?.choices) ? item.choices.filter(c => typeof c === 'string' && c) : []
+  return item?.pick && choices.includes(item.pick) ? [item.pick, ...choices.filter(c => c !== item.pick)] : choices
+}
+
+const OUTCOME_LABELS = {
+  answered: 'You answered',
+  approved: 'You approved',
+  replied: 'You replied in the chat',
+  settled: 'Closed by the agent',
+  dismissed: 'You closed it',
+  timed_out: 'Timer ran out',
+  pushed_out: 'Pushed out (pad full)',
+  replaced: 'Replaced by a newer question',
+  unknown: 'Closed'
+}
+/**
+ * What the user wrote, in full: the answer (the reply that the agent marked, or else the click), or only the
+ * next message in that chat. '' when there is nothing to show.
+ */
+function decisionWords(entry) {
+  const reply = entry?.reply && (entry.reply.text || '(the words are not kept)')
+  if (entry?.outcome === 'answered') {
+    const said = entry.answered ? reply : (entry.clicks || []).filter(c => c.kind === 'Answer' && c.choice).pop()?.choice
+    return said ? `${OUTCOME_LABELS.answered}: ${said}` : ''
+  }
+  return reply && entry.outcome !== 'approved' ? `Your next message: ${reply}` : ''
+}
+/** One honest line per closed item: only a click, or a reply that the agent marked, is called an answer. */
+function decisionOutcomeLabel(entry) {
+  return (entry?.outcome === 'answered' && decisionWords(entry)) || OUTCOME_LABELS[entry?.outcome] || OUTCOME_LABELS.unknown
+}
+
+async function fetchDecisions(agent = restAgent()) {
+  if (!pluginRest) throw new Error('decisions_unavailable')
+  const source = await decisionSource(agent)
+  const data = await agentRest(agent, source === 'engine' ? '/engine/decisions?limit=200' : '/decisions?limit=200')
+  if (!data || data.api_version !== 1) throw new Error('decisions_unavailable')
+  return data
+}
+
+function engineHealthQuery(agent = restAgent()) {
+  return {
+    queryKey: [...ENGINE_HEALTH_KEY, ...agentKey(agent)],
+    queryFn: () => decisionSource(agent),
+    enabled: Boolean(pluginRest),
+    retry: false,
+    staleTime: Infinity,
+    // Only until /health has answered once.
+    refetchInterval: () => (knownSource(agent) ? false : DECISIONS_POLL_MS)
+  }
+}
+
+function decisionsQuery(agent) {
+  return {
+    queryKey: [...DECISIONS_KEY, ...agentKey(agent)],
+    queryFn: () => fetchDecisions(agent),
+    enabled: Boolean(pluginRest),
+    retry: false,
+    staleTime: 10 * 1000,
+    refetchInterval: DECISIONS_POLL_MS
+  }
+}
+
+function refreshDecisions() {
+  queryClient.invalidateQueries({ queryKey: DECISIONS_KEY })
+}
+function refreshNotes() {
+  queryClient.invalidateQueries({ queryKey: NOTES_KEY })
+}
+/** Refresh: read /health again (the source may have switched), then everything it feeds. */
+function refreshEngineSource() {
+  resetDecisionSource()
+  for (const queryKey of [ENGINE_HEALTH_KEY, DECISIONS_KEY, NOTES_KEY, SETTINGS_KEY]) queryClient.invalidateQueries({ queryKey })
+}
+
+/** The titles of that agent's chats, from the all-agents list already in the cache (no extra read). */
+function knownChatTitles(agent) {
+  const titles = new Map()
+  try {
+    for (const [, data] of queryClient.getQueriesData?.({ queryKey: ALL_RECENT_KEY }) || []) {
+      for (const { session, route } of data?.rows || []) {
+        if (session?.id && agentOwnsRoute(agent, route)) titles.set(session.id, session.title || session.preview || '')
+      }
+    }
+  } catch {
+    // titles are a nicety
+  }
+  return titles
+}
+
+// The last text that a button put in each message box (chat id -> { item, text }). While the box
+// still holds exactly that text, another answer to the same question may replace it.
+const placedDrafts = new Map()
+
+/** Does the message box hold something that `setDraft` would delete? An unreadable box counts as yes. */
+async function holdsOtherDraft(composer, item) {
+  if (typeof composer.getDraft !== 'function') return false
+  const now = text(await composer.getDraft(item.session))
+  if (!now) return false
+  const placed = placedDrafts.get(item.session)
+  return !(placed && placed.item === item.id && text(placed.text) === now)
+}
+
+/**
+ * Open the item's chat and put `message` in its message box, but never over a draft of the user.
+ * `how`: 'drafted'; 'kept' (the box holds a draft, so the message is only copied); 'copied'; 'none'.
+ * `kept` and `error` (the chat did not open) say why it is not in the box.
+ */
+async function placeDecision(item, message, hostApi = host) {
+  let kept = false
+  let opened = false
+  let error = null
+  if (item?.session && typeof hostApi.openSession === 'function') {
+    try {
+      await hostApi.openSession(item.session, { awaitHydration: true })
+      opened = true
+      if (hostApi.composer) {
+        kept = true // until the box is known to be free
+        kept = await holdsOtherDraft(hostApi.composer, item)
+        if (!kept && (await hostApi.composer.setDraft(item.session, message))) {
+          placedDrafts.set(item.session, { item: item.id, text: message })
+          return { how: 'drafted', kept, error }
+        }
+      }
+    } catch (reason) {
+      if (!opened) error = reason // the clipboard is left
+    }
+  }
+  try {
+    if (pluginOs?.writeClipboard && (await pluginOs.writeClipboard(message)) !== false) return { how: kept ? 'kept' : 'copied', kept, error }
+  } catch {
+    // nothing else to try
+  }
+  return { how: 'none', kept, error }
+}
+
+/** As placeDecision, but only the outcome: 'drafted', 'kept', 'copied' or 'none'. */
+async function draftDecision(item, message, hostApi = host) {
+  return (await placeDecision(item, message, hostApi)).how
+}
+
+async function sendDecision(item, message) {
+  const { how, kept, error } = await placeDecision(item, message)
+  if (how === 'drafted') host.notify?.({ kind: 'success', message: 'In the chat’s message box. Read it, then press Enter to send.' })
+  else if (how === 'kept') host.notify?.({ kind: 'warning', message: 'That chat has a message you have not sent, so it stays as it is. This text is copied: send your message first, then paste this one.' })
+  else if (how === 'copied' && error) host.notify?.({ kind: 'warning', message: `Could not open that chat: ${text(error?.message ?? error)}. The text is copied.` })
+  else if (how === 'copied') host.notify?.({ kind: 'info', message: 'Copied. Paste it in the chat and send it.' })
+  else if (error) host.notifyError?.(error, OPEN_CHAT_FAILED)
+  else if (kept) host.notify?.({ kind: 'error', message: 'That chat has a message you have not sent, so nothing was put in its message box. Send or clear it, then try again.' })
+  else host.notify?.({ kind: 'error', message: 'Could not open that chat.' })
+}
+
+const OPEN_CHAT_FAILED = 'Could not open that chat'
+
+/** Open the chat of a question. A chat that is gone (deleted, for example) shows its error. */
+async function openDecisionChat(sessionId) {
+  try {
+    if (typeof host.openSession !== 'function') throw new Error('This Hermes Desktop cannot open a chat from here.')
+    await host.openSession(sessionId, { awaitHydration: true })
+  } catch (err) {
+    host.notifyError?.(err, OPEN_CHAT_FAILED)
+  }
+}
+
+const decisionBtn =
+  'rounded-md border border-(--ui-stroke-secondary) px-2 py-0.5 text-[0.75rem] text-(--ui-text-secondary) ' +
+  'transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground'
+const pickStyle = { borderColor: 'var(--ui-accent)', color: 'var(--ui-text-primary)', fontWeight: 600 }
+
+// Only the screen is shortened. Every message that a button drafts holds the full text, or the
+// server could not match it, and the agent would get half an instruction.
+const QUESTION_SHOWN_CHARS = 400
+// A choice is never shortened: its end can turn its meaning around. It wraps instead (inline: see segActiveStyle).
+const choiceStyle = { maxWidth: '100%', textAlign: 'left', whiteSpace: 'normal', overflowWrap: 'anywhere' }
+
+function shortForScreen(value, max = QUESTION_SHOWN_CHARS) {
+  const chars = [...value]
+  return chars.length > max ? `${chars.slice(0, max).join('').trimEnd()}…` : value
+}
+
+/** Done: the user closes an open question. The trail keeps it, with what the user wrote after it. */
+const closeDecision = (item, agent = restAgent()) =>
+  engineCall(agent, noteUrl(item.id), { method: 'DELETE' }, 'Could not close the question', refreshDecisions)
+
+function DecisionCard({ item, title, source, agent = restAgent() }) {
+  const [showAll, setShowAll] = useState(false)
+  const question = decisionText(item.text)
+  const short = shortForScreen(question)
+  const isApproval = item.kind === 'approval'
+  const choices = decisionChoices(item)
+  const clicked = (item.clicks || []).filter(c => c.kind !== 'Continue').pop()
+  const buttons = isApproval
+    ? [jsx('button', { type: 'button', className: decisionBtn, style: pickStyle, onClick: () => void sendDecision(item, decisionApprovalMessage(item, source)), children: 'Approve' }, 'approve')]
+    : [
+        ...choices.map(choice =>
+          jsx('button', {
+            type: 'button',
+            className: decisionBtn,
+            style: choice === item.pick ? { ...choiceStyle, ...pickStyle } : choiceStyle,
+            title: choice === item.pick ? 'Agent’s pick' : undefined,
+            onClick: () => void sendDecision(item, decisionAnswerMessage(item, choice, source)),
+            children: choice === item.pick ? `★ ${choice}` : choice
+          }, `c-${choice}`)
+        ),
+        jsx('button', { type: 'button', className: decisionBtn, onClick: () => void sendDecision(item, decisionOtherDraft(item, source)), children: 'Something else…' }, 'other')
+      ]
+  return jsxs('div', {
+    className: 'mx-1.5 mb-1.5 rounded-md border border-(--ui-stroke-secondary) px-2.5 py-2',
+    children: [
+      jsxs('div', {
+        className: 'flex items-start gap-1.5 text-[0.8125rem] leading-snug text-(--ui-text-primary)',
+        children: [
+          jsx('span', { 'aria-hidden': 'true', children: isApproval ? '⏳' : '❓' }),
+          jsx('span', { className: 'min-w-0 flex-1 break-words', 'data-question': item.id, children: showAll ? question : short })
+        ]
+      }),
+      short === question ? null : jsx('button', {
+        type: 'button',
+        className: `${hintStyle} mt-1 underline hover:text-foreground`,
+        'aria-expanded': showAll,
+        onClick: () => setShowAll(!showAll),
+        children: showAll ? 'Show less' : 'Show all'
+      }),
+      item.why ? jsx('div', { className: `${hintStyle} mt-1`, children: `Holds up: ${item.why}` }) : null,
+      clicked ? jsx('div', { className: `${hintStyle} mt-1`, children: clicked.kind === 'Answer' ? `You clicked: ${clicked.choice || 'your own answer'} (waiting for the agent)` : 'You approved (waiting for the agent)' }) : null,
+      item.replied_at && source === 'engine' ? jsxs('div', {
+        className: `${hintStyle} mt-1 flex items-center gap-2`,
+        children: [
+          jsx('span', { children: 'Your next message came after this' }),
+          jsx('button', { type: 'button', className: decisionBtn, onClick: () => void closeDecision(item, agent), title: 'Close this question. The trail keeps it.', children: 'Done' })
+        ]
+      }) : null,
+      jsx('div', { className: 'mt-1.5 flex flex-wrap gap-1', children: buttons }),
+      jsxs('div', {
+        className: `${hintStyle} mt-1.5 flex items-center gap-2`,
+        children: [
+          jsx('span', { className: 'min-w-0 flex-1 truncate', children: [title || (item.session ? 'Chat' : 'No chat'), timeAgo(item.created)].filter(Boolean).join(' · ') }),
+          item.session ? jsx('button', { type: 'button', className: 'underline hover:text-foreground', onClick: () => void sendDecision(item, decisionContinueMessage(item, source)), title: 'Ask the agent to recap it in that chat', children: 'Recap' }) : null,
+          item.session ? jsx('button', { type: 'button', className: 'underline hover:text-foreground', onClick: () => void openDecisionChat(item.session), children: 'Open chat' }) : null
+        ]
+      })
+    ]
+  })
+}
+
+const isAnswered = entry => entry.outcome === 'answered' || entry.outcome === 'approved'
+const WORDS_SHOWN_CHARS = 160
+
+function TrailRow({ entry, title }) {
+  const [showAll, setShowAll] = useState(false)
+  const answered = isAnswered(entry)
+  const words = decisionWords(entry)
+  const short = shortForScreen(words, WORDS_SHOWN_CHARS)
+  const label = decisionOutcomeLabel(entry)
+  const color = answered ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)'
+  return jsxs('div', {
+    children: [
+      jsxs('button', {
+        type: 'button',
+        className: `${rowBtn} items-start`,
+        disabled: !entry.session,
+        onClick: () => entry.session && void openDecisionChat(entry.session),
+        title: entry.session ? 'Open the chat' : undefined,
+        children: [
+          jsx('span', { 'aria-hidden': 'true', className: 'pt-0.5', children: answered ? '✓' : '·' }),
+          jsxs('span', {
+            className: 'min-w-0 flex-1',
+            children: [
+              jsx('span', { className: 'block truncate', children: decisionText(entry.text) }),
+              jsx('span', {
+                className: 'block text-[0.6875rem]',
+                style: { color },
+                children: [label === words ? null : label, title, timeAgo(entry.closed)].filter(Boolean).join(' · ')
+              })
+            ]
+          })
+        ]
+      }),
+      // Outside the button, so that the text can be selected.
+      words ? jsxs('div', {
+        className: `${hintStyle} pb-1.5 pl-7 pr-2.5`,
+        children: [
+          jsx('span', { className: 'whitespace-pre-wrap break-words', style: { color }, 'data-trail-words': entry.id, children: showAll ? words : short }),
+          short === words ? null : jsx('button', {
+            type: 'button',
+            className: 'ml-1 underline hover:text-foreground',
+            'aria-expanded': showAll,
+            onClick: () => setShowAll(!showAll),
+            children: showAll ? 'Show less' : 'Show all'
+          })
+        ]
+      }) : null
+    ]
+  })
+}
+
+const CATCH_LABEL = 'Catch questions from chats'
+const CATCH_ON_TEXT =
+  'On: Navigator reads each reply, each message you send, and tool calls with their results. It keeps open questions and ' +
+  'requests that timed out. With each of them it notes your later messages in that chat (the first one and the newest two), ' +
+  'and the trail shows one of them when the question closes. It keeps the words only of a message that this desktop ' +
+  'app sent. Of a message from a terminal it notes only that it came. Messages of messaging apps are not stored. ' +
+  'A message that looks like it holds a secret, or that names a password, PIN, one-time code, token or key, is not kept. ' +
+  'This check is not complete: a secret can still be kept. ' +
+  'All this stays on the machine of this agent, with one exception: when you write in a chat, its agent is told which of ' +
+  'its questions are still open or were just cleared, and that goes to the model provider with your message.'
+const CATCH_OFF_TEXT =
+  'Off: Navigator reads no chat text. Turn it on to collect here what an agent left waiting on you: a question at the ' +
+  'end of its reply that gets no answer for two hours, a permission request that timed out, and a question left blank ' +
+  'in a form. An agent can still put a question here itself.'
+
+/** The one switch for the server hooks that read chat text (also: the settings command of the server half). */
+function CatchSwitch({ settings, agent = restAgent() }) {
+  const ready = Boolean(settings.data)
+  const on = settings.data?.catch_questions === true
+  return jsxs('div', {
+    className: `${hintStyle} px-3 pb-2`,
+    'data-catch-switch': 'true',
+    children: [
+      jsx('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': on,
+        className: linkBtn,
+        disabled: !ready,
+        onClick: () => void setCatching(!on, agent),
+        children: `${CATCH_LABEL}: ${on ? 'On' : 'Off'}`
+      }),
+      ready ? jsx('p', { className: 'mt-1', children: on ? CATCH_ON_TEXT : CATCH_OFF_TEXT }) : null
+    ]
+  })
+}
+
+const DECISIONS_EMPTY_TEXT =
+  'Nothing waits on you. This tab collects what an agent left waiting on you: a question at the end of its reply ' +
+  'that gets no answer for two hours, a permission request that timed out, and a question left blank in a form. ' +
+  'It is here so these do not get lost in old chats. When you answer from here, the answer goes into that ' +
+  'chat’s message box for you to read and send.'
+
+/** A poll that failed after a good one: the last answer stays on the screen, with this line. */
+function staleNote(query) {
+  if (query.status !== 'error') return null
+  const reason = text(query.error?.message)
+  return jsx('div', { className: `${hintStyle} px-3 pb-1`, role: 'status', 'data-stale-note': 'true', children: `Could not read again${reason ? `: ${reason}` : ''}. This is the last answer.` })
+}
+
+function DecisionsPanel() {
+  const agent = useRestAgent()
+  const query = useQuery(decisionsQuery(agent))
+  const ownEngine = Boolean(query.data) && sourceOf(query.data) === 'engine'
+  const settings = useQuery(settingsQuery(ownEngine, agent))
+  const titles = knownChatTitles(agent)
+  if (query.status === 'pending') return jsx('div', { className: `${hintStyle} p-3`, children: 'Loading decisions…' })
+  const name = agent.profile || 'default'
+  if (!query.data) return jsx('div', { className: `${hintStyle} p-3`, children: `Could not read the decisions of the agent “${name}”. Refresh to try again.` })
+  const { open = [], trail = [], quiet = 0 } = query.data
+  const source = sourceOf(query.data)
+  const answered = trail.filter(isAnswered).length
+  const header = jsx('div', { className: `${hintStyle} px-3 py-1`, children: `Waiting on you: ${open.length}${quiet ? ` (+${quiet} still in the 2-hour quiet time)` : ''} · agent “${name}”` })
+  const catchSwitch = ownEngine ? jsx(CatchSwitch, { settings, agent }) : null
+  const catchOff = ownEngine && Boolean(settings.data) && settings.data.catch_questions !== true
+  const stale = staleNote(query)
+  const blocked = previewBlocks(agent) ? jsx('p', { className: `${hintStyle} px-3 py-1`, role: 'status', 'data-preview-on': 'true', children: PREVIEW_ON_TEXT }) : null
+  if (open.length === 0 && trail.length === 0) {
+    return jsxs('div', {
+      className: 'min-h-0 flex-1 overflow-y-auto pb-3',
+      children: [header, stale, blocked, catchSwitch, catchOff || blocked ? null : jsx('p', { className: `${hintStyle} px-3 py-1`, 'data-empty-state': 'decisions', children: DECISIONS_EMPTY_TEXT })]
+    })
+  }
+  return jsxs('div', {
+    className: 'min-h-0 flex-1 overflow-y-auto pb-3',
+    children: [
+      header,
+      stale,
+      blocked,
+      catchSwitch,
+      ...open.map(item => jsx(DecisionCard, { item, title: titles.get(item.session), source, agent }, `o-${item.id}-${item.created}`)),
+      open.length === 0 ? jsx('div', { className: `${hintStyle} px-3 pb-2`, children: 'Nothing waits on you.' }) : null,
+      jsx('div', { className: `${hintStyle} border-t border-(--ui-stroke-secondary) px-3 pt-2 pb-1`, children: `Trail: ${trail.length} closed · ${answered} answered` }),
+      ...trail.map(entry => jsx(TrailRow, { entry, title: titles.get(entry.session) }, `t-${entry.id}-${entry.created}-${entry.closed}`)),
+      trail.length === 0
+        ? jsx('div', { className: `${hintStyle} px-3`, children: source === 'engine' ? 'No closed questions yet.' : 'No closed questions yet. Pad records them from v0.9.0 on.' })
+        : null
+    ]
+  })
+}
+
+// ── Notes (the own engine's notes; shown only once the engine runs) ─────────
+
+const TTL_CHOICES = [['1h', '1h'], ['1d', '1d'], ['7d', '7d'], ['keep', 'Keep']]
+const NOTES_OFF_TEXT = 'Notes arrive when Navigator switches to its own decision engine. Until then this tab reads and saves nothing.'
+const NOTES_EMPTY_TEXT =
+  'No notes yet. Write a short note for yourself and pick how long it stays: 1 hour, 1 day, 7 days, or Keep. ' +
+  'A note goes away by itself when its timer runs out. Notes that belong to no chat are private. Tie a note to one chat, ' +
+  'and the agent of that chat sees it when you let the agent see items of its own chat; no other chat sees it, unless ' +
+  'you let every chat see every item (see the two switches below).'
+const CONSENT_TITLE = 'Let the agent see items of its own chat?'
+const CONSENT_TEXT =
+  'When this is on, the agent sees the open questions and the notes that are tied to the chat it is in. A note you tie ' +
+  'to one chat is sent only to that chat, never to another one. Notes you leave with no chat belong to no chat, so they ' +
+  'stay private. The text of the newest of those items is sent to the model provider ' +
+  'with every turn of that chat, up to 40 lines and 4,000 characters. You can turn it off here at any time. It takes ' +
+  'effect from your next message; the short hint that tells the agent comes after Hermes restarts.'
+const SCOPE_CONSENT_TITLE = 'Show items of every chat to every chat?'
+const SCOPE_CONSENT_TEXT =
+  'This is the setting that made unrelated chats bring up other chats’ questions. When it is on, the newest notes and ' +
+  'open questions of every chat, including the notes you write here, are sent to the model provider with every turn ' +
+  'of every chat. You can go back to this chat only here at any time. It takes effect from your next message.'
+const notesViewAtom = atom('pages')
+const notesPageAtom = atom(0) // 0 = the newest note (New when there is none); -1 = New
+const notesDraftAtom = atom('')
+const notesTtlAtom = atom('7d')
+const notesEditAtom = atom(null) // { id, text } while a note is edited
+const notesChatAtom = atom('') // the chat a new note is tied to; '' = no chat (private)
+const NOTE_CHAT_NONE_LABEL = 'No chat (private)'
+const NOTE_CHAT_UNLISTED_LABEL = 'a chat not in the recent list'
+const NOTE_CHAT_LIMIT = 100
+const navMenuAtom = atom(false)
+const navDialogAtom = atom(null) // 'consent' | 'scope-consent' | 'clear-trail' | 'delete-note' | null
+// The agent whose data the open dialog, and the note in the edit box, belong to. The focus can
+// move while they are open.
+let navDialogAgent = null
+let navDialogNote = null // the note that 'delete-note' asks about
+let notesEditAgent = null
+function openNavDialog(kind, agent, note = null) {
+  navDialogAgent = agent
+  navDialogNote = note
+  navDialogAtom.set(kind)
+}
+
+function noteTimeLeft(item, nowSec) {
+  if (item.expires === null || item.expires === undefined) return 'kept'
+  const s = Math.floor(item.expires - nowSec)
+  if (s <= 0) return 'expiring'
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}m left`
+  if (s < 48 * 3600) return `${Math.floor(s / 3600)}h left`
+  return `${Math.floor(s / 86400)}d left`
+}
+/** ← / → turn pages, never while typing (the arrows move the caret there). */
+function navKeyDelta(event) {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return 0
+  const tag = event.target?.tagName
+  if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return 0
+  return event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
+}
+/** -1 is the New page, 0 the newest note. */
+function pagePosition(page, count) {
+  return count === 0 ? -1 : Math.max(-1, Math.min(count - 1, page ?? 0))
+}
+const stepPage = (position, delta, count) => Math.max(-1, Math.min(count - 1, position + delta))
+
+// The note that the Pages view shows. A page is a position in the list, and a new or an expired
+// note moves the list. So the view follows the id, and the position is only the way back when that
+// note is gone. `page` is the notesPageAtom value it belongs to: a page that is set from outside
+// wins. `id: null` is the New page. `awaited`: just added, and not in the list that was read last.
+let openNote = null // { agent, page, id, position, awaited }
+
+function openNotePosition(page, items, agent, writing) {
+  if (!openNote || openNote.page !== page || !sameAgent(openNote.agent, agent)) return pagePosition(page, items.length)
+  // The first note of another writer must not replace the form that the user types in.
+  if (openNote.id === null) return writing ? -1 : pagePosition(page, items.length)
+  const at = items.findIndex(item => item.id === openNote.id)
+  return at >= 0 ? at : pagePosition(openNote.position, items.length)
+}
+function openNotePage(position, items, agent) {
+  openNote = { agent, page: position, id: items[position]?.id ?? null, position }
+  notesPageAtom.set(position)
+}
+/** After each render: remember the shown note, and give the page the position it has now. */
+function keepOpenNote(page, position, items, agent) {
+  const same = openNote && openNote.page === page && sameAgent(openNote.agent, agent)
+  if (same && openNote.awaited && !items.some(item => item.id === openNote.id)) return
+  if (items.length) openNotePage(position, items, agent)
+  else openNote = { agent, page, id: null, position }
+}
+
+async function fetchNotes(agent = restAgent()) {
+  if (!pluginRest) throw new Error('notes_unavailable')
+  const data = await agentRest(agent, '/engine/items')
+  const items = (Array.isArray(data?.items) ? data.items : [])
+    .filter(it => it?.kind === 'note' && typeof it.id === 'string' && typeof it.text === 'string' &&
+      Number.isFinite(it.created) && (it.expires === null || Number.isFinite(it.expires)))
+    .sort((a, b) => b.created - a.created)
+  return { items, skew: Number.isFinite(data?.now) ? data.now - Date.now() / 1000 : 0 }
+}
+async function fetchEngineSettings(agent = restAgent()) {
+  if (!pluginRest) throw new Error('settings_unavailable')
+  const data = await agentRest(agent, '/engine/settings')
+  return { catch_questions: data?.settings?.catch_questions === true, inject_notes: data?.settings?.inject_notes === true, agent_scope: data?.settings?.agent_scope === 'all' ? 'all' : 'session' }
+}
+const notesQuery = (on, agent) => ({ queryKey: [...NOTES_KEY, ...agentKey(agent)], queryFn: () => fetchNotes(agent), enabled: Boolean(on && pluginRest), retry: false, refetchInterval: DECISIONS_POLL_MS })
+const settingsQuery = (on, agent) => ({ queryKey: [...SETTINGS_KEY, ...agentKey(agent)], queryFn: () => fetchEngineSettings(agent), enabled: Boolean(on && pluginRest), retry: false })
+
+/** One change on the server half. `agent` is the agent that the user sees on the screen. */
+async function engineCall(agent, path, opts, failTitle, after = refreshNotes) {
+  try {
+    const out = await agentRest(agent, path, opts)
+    after()
+    return out ?? {}
+  } catch (err) {
+    host.notifyError?.(err, failTitle)
+    return null
+  }
+}
+const noteUrl = id => `/engine/items/${encodeURIComponent(id)}`
+const refreshSettings = () => queryClient.invalidateQueries({ queryKey: SETTINGS_KEY })
+const addNote = (text, ttl, chat = '', agent = restAgent()) =>
+  engineCall(agent, '/engine/items', { method: 'POST', body: chat ? { text, ttl, session: chat } : { text, ttl } }, 'Could not add the note')
+/** Tie a note to one chat, or (null) to no chat: private again. */
+const linkNote = (id, chat, agent = restAgent()) => engineCall(agent, noteUrl(id), { method: 'PATCH', body: { session: chat || null } }, 'Could not change the note’s chat')
+const saveNote = (id, text, agent = restAgent()) => engineCall(agent, noteUrl(id), { method: 'PATCH', body: { text } }, 'Could not save the note')
+const retimeNote = (id, ttl, agent = restAgent()) => engineCall(agent, noteUrl(id), { method: 'PATCH', body: { ttl } }, 'Could not change the timer')
+const deleteNote = (id, agent = restAgent()) => engineCall(agent, noteUrl(id), { method: 'DELETE' }, 'Could not delete the note')
+const setCatching = (on, agent = restAgent()) =>
+  engineCall(agent, '/engine/settings', { method: 'POST', body: { catch_questions: on } },
+    'Could not change question catching', refreshSettings)
+/** Only the dialog's confirm sends consent: true. Turning off needs no dialog. */
+const setNoteSharing = (on, agent = restAgent()) =>
+  engineCall(agent, '/engine/settings', { method: 'POST', body: on ? { inject_notes: true, consent: true } : { inject_notes: false } },
+    'Could not change note sharing', refreshSettings)
+/** Only the scope dialog's confirm sends scope_consent: true. Going back to this chat only needs no dialog. */
+const setNoteScope = (scope, agent = restAgent()) =>
+  engineCall(agent, '/engine/settings', { method: 'POST', body: scope === 'all' ? { agent_scope: 'all', scope_consent: true } : { agent_scope: 'session' } },
+    'Could not change who sees the items', refreshSettings)
+const clearTrail = (agent = restAgent()) => engineCall(agent, '/engine/history', { method: 'DELETE' }, 'Could not clear the trail', refreshDecisions)
+
+/** Download the notes as JSON; without a document (or if that fails), copy the JSON. */
+async function exportNotes(doc = typeof document === 'undefined' ? null : document, agent = restAgent()) {
+  let json
+  try {
+    const { items } = await fetchNotes(agent)
+    json = JSON.stringify({ exported_at: new Date().toISOString(), notes: items.map(({ id, text, created, expires }) => ({ id, text, created, expires })) }, null, 2)
+  } catch (err) {
+    host.notifyError?.(err, 'Could not read the notes')
+    return 'none'
+  }
+  try {
+    if (doc?.createElement && typeof URL?.createObjectURL === 'function') {
+      const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }))
+      const anchor = doc.createElement('a')
+      anchor.href = url
+      anchor.download = `navigator-notes-${new Date().toISOString().slice(0, 10)}.json`
+      anchor.click()
+      URL.revokeObjectURL(url)
+      host.notify?.({ kind: 'success', message: 'Notes exported.' })
+      return 'downloaded'
+    }
+  } catch {
+    // fall back to the clipboard
+  }
+  if (await copyText(json)) {
+    host.notify?.({ kind: 'info', message: 'Notes copied as JSON.' })
+    return 'copied'
+  }
+  host.notify?.({ kind: 'error', message: 'Could not export the notes.' })
+  return 'none'
+}
+
+const noteBox =
+  'w-full rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-2 py-1 text-[0.8125rem] ' +
+  'text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-quaternary) focus:border-(--ui-accent)'
+const linkBtn = 'underline hover:text-foreground disabled:opacity-40'
+
+function TtlSelect({ value, onChange, label }) {
+  return jsx('select', {
+    className: 'rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-1 py-0.5 text-[0.75rem] text-(--ui-text-secondary)',
+    value,
+    'aria-label': label,
+    onChange: e => onChange(e.target.value),
+    children: [
+      value === '' ? jsx('option', { value: '', disabled: true, children: 'Timer…' }, 'none') : null,
+      ...TTL_CHOICES.map(([v, l]) => jsx('option', { value: v, children: l }, v))
+    ]
+  })
+}
+
+/**
+ * The chats a note can be tied to: the chats of the agent whose engine serves the Notes tab (the same machine
+ * and profile), from the all-agents list, newest first. A chat of another agent never sees this engine's notes.
+ */
+function noteChatChoices(rows, engineRoute) {
+  const wanted = engineRoute ? routeKey(engineRoute) : ''
+  if (!wanted || !Array.isArray(rows)) return []
+  const out = []
+  for (const row of rows) {
+    const id = text(row?.session?.id)
+    if (!id || routeKey(row.route) !== wanted || out.some(c => c.id === id)) continue
+    out.push({ id, label: text(row.session.title) || text(row.session.preview) || 'Untitled chat' })
+    if (out.length >= NOTE_CHAT_LIMIT) break
+  }
+  return out
+}
+
+function noteChatLabel(chat, chats) {
+  if (!chat) return 'Private: no chat'
+  return `Chat: ${chats.find(c => c.id === chat)?.label || NOTE_CHAT_UNLISTED_LABEL}`
+}
+
+function ChatSelect({ value, chats, onChange, label }) {
+  const listed = !value || chats.some(c => c.id === value)
+  return jsx('select', {
+    className: 'max-w-48 truncate rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-1 py-0.5 text-[0.75rem] text-(--ui-text-secondary)',
+    value: value || '',
+    'aria-label': label,
+    onChange: e => onChange(e.target.value),
+    children: [
+      jsx('option', { value: '', children: NOTE_CHAT_NONE_LABEL }, 'none'),
+      listed ? null : jsx('option', { value, children: NOTE_CHAT_UNLISTED_LABEL }, 'unlisted'),
+      ...chats.map(c => jsx('option', { value: c.id, children: c.label }, c.id))
+    ]
+  })
+}
+
+function NewNote({ draft, ttl, chat = '', chats = [], agent = restAgent(), after }) {
+  return jsxs('div', {
+    className: 'px-3 py-2',
+    children: [
+      jsx('textarea', { className: noteBox, rows: 3, placeholder: 'A new note…', value: draft, 'aria-label': 'New note', onChange: e => notesDraftAtom.set(e.target.value) }),
+      jsxs('div', {
+        className: `${hintStyle} mt-1 flex items-center gap-2`,
+        children: [
+          jsx(TtlSelect, { value: ttl, onChange: v => notesTtlAtom.set(v), label: 'Self-destruct timer' }),
+          jsx(ChatSelect, { value: chat, chats, onChange: v => notesChatAtom.set(v), label: 'Tie the new note to a chat' }),
+          jsx('button', {
+            type: 'button',
+            className: decisionBtn,
+            disabled: !draft.trim(),
+            onClick: async () => {
+              const added = await addNote(draft.trim(), ttl, chat, agent)
+              if (added) {
+                notesDraftAtom.set('')
+                notesChatAtom.set('')
+                after?.(added.item?.id)
+              }
+            },
+            children: 'Add note'
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function NoteBody({ item, now, edit, chats = [], agent = restAgent() }) {
+  // Two agents can each have a note with the same id.
+  if (edit?.id === item.id && (!notesEditAgent || sameAgent(notesEditAgent, agent))) {
+    return jsxs('div', {
+      children: [
+        jsx('textarea', { className: noteBox, rows: 4, value: edit.text, 'aria-label': 'Edit note', onChange: e => notesEditAtom.set({ id: item.id, text: e.target.value }) }),
+        jsxs('div', {
+          className: `${hintStyle} mt-1 flex gap-2`,
+          children: [
+            jsx('button', { type: 'button', className: decisionBtn, disabled: !edit.text.trim(), onClick: async () => { if (await saveNote(item.id, edit.text.trim(), agent)) notesEditAtom.set(null) }, children: 'Save' }),
+            jsx('button', { type: 'button', className: linkBtn, onClick: () => notesEditAtom.set(null), children: 'Cancel' })
+          ]
+        })
+      ]
+    })
+  }
+  return jsxs('div', {
+    children: [
+      jsx('div', { className: 'whitespace-pre-wrap break-words text-[0.8125rem] leading-snug text-(--ui-text-primary)', children: item.text }),
+      jsxs('div', {
+        className: `${hintStyle} mt-1 flex flex-wrap items-center gap-2`,
+        children: [
+          jsx('span', { className: 'tabular-nums', 'data-note-timer': item.id, children: noteTimeLeft(item, now) }),
+          jsx(TtlSelect, { value: '', onChange: v => void retimeNote(item.id, v, agent), label: 'Change the timer' }),
+          jsx('span', { 'data-note-chat': item.id, children: noteChatLabel(text(item.ref?.session), chats) }),
+          jsx(ChatSelect, { value: text(item.ref?.session), chats, onChange: v => void linkNote(item.id, v, agent), label: 'Tie this note to a chat' }),
+          jsx('button', { type: 'button', className: linkBtn, onClick: () => { notesEditAgent = agent; notesEditAtom.set({ id: item.id, text: item.text }) }, children: 'Edit' }),
+          jsx('button', { type: 'button', className: linkBtn, onClick: () => openNavDialog('delete-note', agent, item), children: 'Delete' })
+        ]
+      })
+    ]
+  })
+}
+
+function NotesPanel({ engineActive, routes = [], engineRoute = null }) {
+  const agent = useRestAgent()
+  const notes = useQuery(notesQuery(engineActive, agent))
+  const settings = useQuery(settingsQuery(engineActive, agent))
+  // The same list (and query key) as the All agents tab: no extra read once that tab has loaded it.
+  const catalogKey = normalizeRoutes(routes).map(routeKey).sort().join('|')
+  const recent = useQuery({
+    queryKey: [...ALL_RECENT_KEY, catalogKey],
+    queryFn: () => fetchAllRecent(routes),
+    enabled: Boolean(engineActive && catalogKey),
+    staleTime: ALL_RECENT_STALE_MS
+  })
+  const chat = useValue(notesChatAtom)
+  const view = useValue(notesViewAtom)
+  const page = useValue(notesPageAtom)
+  const draft = useValue(notesDraftAtom)
+  const ttl = useValue(notesTtlAtom)
+  const edit = useValue(notesEditAtom)
+  const items = notes.data?.items ?? []
+  const pos = openNotePosition(page, items, agent, Boolean(draft.trim()))
+  useEffect(() => {
+    if (engineActive && notes.data && view === 'pages') keepOpenNote(page, pos, items, agent)
+  })
+  if (!engineActive) return jsx('p', { className: `${hintStyle} p-3`, 'data-empty-state': 'notes-off', children: previewBlocks(agent) ? PREVIEW_ON_TEXT : NOTES_OFF_TEXT })
+  if (notes.status === 'pending') return jsx('div', { className: `${hintStyle} p-3`, children: 'Loading notes…' })
+  if (!notes.data) return jsx('div', { className: `${hintStyle} p-3`, children: 'Could not load the notes. Refresh to try again.' })
+  const now = Date.now() / 1000 + (notes.data.skew || 0)
+  const sharing = settings.data?.inject_notes === true
+  const everyChat = sharing && settings.data?.agent_scope === 'all'
+  const chats = noteChatChoices(recent.data?.rows, engineRoute)
+  const empty = items.length === 0 ? jsx('p', { className: `${hintStyle} px-3 py-1`, 'data-empty-state': 'notes', children: NOTES_EMPTY_TEXT }) : null
+  const body = view === 'list'
+    ? [
+        jsx(NewNote, { draft, ttl, chat, chats, agent }, 'new'),
+        empty,
+        ...items.map(item => jsx('div', { className: 'mx-1.5 mb-1.5 rounded-md border border-(--ui-stroke-secondary) px-2.5 py-2', 'data-note': item.id, children: jsx(NoteBody, { item, now, edit, chats, agent }) }, item.id))
+      ]
+    : pos < 0
+      ? [empty, jsx(NewNote, { draft, ttl, chat, chats, agent, after: id => {
+          openNote = id ? { agent, page: 0, id, position: 0, awaited: true } : null
+          notesPageAtom.set(0)
+        } }, 'new')]
+      : [jsx('div', { className: 'px-3 py-2', 'data-note': items[pos].id, children: jsx(NoteBody, { item: items[pos], now, edit, chats, agent }) }, items[pos].id)]
+  return jsxs('div', {
+    className: 'min-h-0 flex-1 overflow-y-auto pb-3 outline-none',
+    tabIndex: 0,
+    'aria-label': 'Notes',
+    onKeyDown: e => {
+      const delta = view === 'pages' ? navKeyDelta(e) : 0
+      if (!delta) return
+      e.preventDefault?.()
+      openNotePage(stepPage(pos, delta, items.length), items, agent)
+    },
+    children: [
+      jsxs('div', {
+        className: 'flex items-center gap-1 px-2.5 py-1.5',
+        children: [
+          jsx('button', { type: 'button', ...segmentProps(view === 'pages'), 'aria-pressed': view === 'pages', onClick: () => notesViewAtom.set('pages'), children: 'Pages' }),
+          jsx('button', { type: 'button', ...segmentProps(view === 'list'), 'aria-pressed': view === 'list', onClick: () => notesViewAtom.set('list'), children: 'List' }),
+          view === 'pages' ? jsxs('div', {
+            className: `${hintStyle} ml-auto flex items-center gap-1`,
+            children: [
+              jsx('button', { type: 'button', className: chipBtn, 'aria-label': 'Newer note', title: 'Newer (←)', disabled: pos <= -1, onClick: () => openNotePage(stepPage(pos, -1, items.length), items, agent), children: '‹' }),
+              jsx('span', { className: 'tabular-nums', 'data-page-label': 'true', children: pos < 0 ? 'New' : `${pos + 1} / ${items.length}` }),
+              jsx('button', { type: 'button', className: chipBtn, 'aria-label': 'Older note', title: 'Older (→)', disabled: pos >= items.length - 1, onClick: () => openNotePage(stepPage(pos, 1, items.length), items, agent), children: '›' })
+            ]
+          }) : null
+        ]
+      }),
+      staleNote(notes),
+      ...body,
+      jsxs('div', {
+        className: `${hintStyle} border-t border-(--ui-stroke-secondary) mt-2 flex flex-col items-start gap-1 px-3 pt-2`,
+        children: [
+          jsx('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': sharing,
+            className: linkBtn,
+            disabled: !settings.data,
+            onClick: () => (sharing ? void setNoteSharing(false, agent) : openNavDialog('consent', agent)),
+            children: `Let the agent see items of its own chat each turn: ${sharing ? 'On' : 'Off'}`
+          }),
+          sharing ? jsx('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': everyChat,
+            'data-scope-switch': 'true',
+            className: linkBtn,
+            onClick: () => (everyChat ? void setNoteScope('session', agent) : openNavDialog('scope-consent', agent)),
+            children: `Let every chat see every item: ${everyChat ? 'On' : 'Off'}`
+          }) : null
+        ]
+      })
+    ]
+  })
+}
+
+/** The small ⋯ menu: Export notes, Clear trail. Only with the own engine (Pad's trail is Pad's). */
+function NavMenu({ push, agent = restAgent() }) {
+  const open = useValue(navMenuAtom)
+  const item = (label, onClick) => jsx('button', { type: 'button', role: 'menuitem', className: `${rowBtn} py-1 text-[0.75rem]`, onClick: () => { navMenuAtom.set(false); onClick() }, children: label }, label)
+  return jsxs('div', {
+    className: `relative${push ? ' ml-auto' : ''}`,
+    children: [
+      jsx('button', { type: 'button', className: chipBtn, 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': open, title: 'More', onClick: () => navMenuAtom.set(!open), children: '⋯' }),
+      open ? jsxs('div', {
+        role: 'menu',
+        className: 'absolute right-0 top-7 z-10 min-w-36 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-primary) p-1 shadow',
+        children: [item('Export notes', () => void exportNotes(undefined, agent)), item('Clear trail…', () => openNavDialog('clear-trail', agent))]
+      }) : null
+    ]
+  })
+}
+
+function NavDialogs() {
+  const dialog = useValue(navDialogAtom)
+  const agent = navDialogAgent || restAgent()
+  const close = () => openNavDialog(null, null)
+  if (dialog === 'consent') {
+    return jsx(ConfirmDialog, {
+      open: true,
+      onClose: close,
+      title: CONSENT_TITLE,
+      description: CONSENT_TEXT,
+      confirmLabel: 'Share my notes',
+      onConfirm: async () => {
+        await setNoteSharing(true, agent)
+        close()
+      }
+    })
+  }
+  if (dialog === 'scope-consent') {
+    return jsx(ConfirmDialog, {
+      open: true,
+      onClose: close,
+      title: SCOPE_CONSENT_TITLE,
+      description: SCOPE_CONSENT_TEXT,
+      confirmLabel: 'Show every item to every chat',
+      onConfirm: async () => {
+        await setNoteScope('all', agent)
+        close()
+      }
+    })
+  }
+  if (dialog === 'delete-note' && navDialogNote) {
+    const note = navDialogNote
+    return jsx(ConfirmDialog, {
+      open: true,
+      onClose: close,
+      title: 'Delete this note?',
+      description: `“${shortForScreen(note.text, 200)}” This cannot be undone.`,
+      confirmLabel: 'Delete note',
+      destructive: true,
+      onConfirm: async () => {
+        await deleteNote(note.id, agent)
+        close()
+      }
+    })
+  }
+  if (dialog === 'clear-trail') {
+    return jsx(ConfirmDialog, {
+      open: true,
+      onClose: close,
+      title: 'Clear the trail',
+      description: 'Remove every closed question, with your answers, clicks and messages, from the trail? Open questions stay, but the messages kept with them go too, and so does each damaged store file that was set aside. This cannot be undone.',
+      confirmLabel: 'Clear trail',
+      destructive: true,
+      onConfirm: async () => {
+        await clearTrail(agent)
+        close()
+      }
+    })
+  }
+  return null
+}
+
 function NavigatorShell({ onClose } = {}) {
-  const view = useValue(viewAtom)
+  // preview.7: v1's three views come
+  // back inside the Chats tab: All agents (v2's default), Projects and Timeline, with the
+  // profile selector, saved views, bulk select, the Where chooser and the background menu.
+  // v2's own parts stay: the Decisions and Notes tabs, Asked me and Pinned (All agents).
+  const view = resolveView(useValue(viewAtom))
   const q = useValue(queryAtom)
   const profile = useValue(host.state.profile)
   const connectionId = host.state.connectionId ? useValue(host.state.connectionId) : ''
@@ -4170,51 +5895,144 @@ function NavigatorShell({ onClose } = {}) {
   const liveRoute = activeRoute || (catalog.status === 'legacy' ? legacyActiveRoute(profile) : null)
   const liveQuery = useQuery(liveActivityQuery(liveRoute))
   const liveActivity = liveQuery.data || null
+  const hasAll = typeof host?.listPersistedSessions === 'function'
+  const isAll = view === 'all'
   const showLiveScope = Boolean(
-    liveActivity?.route && (view === 'all' || (selectedRoute && routeKey(selectedRoute) !== routeKey(liveActivity.route)))
+    liveActivity?.route && (isAll || (selectedRoute && routeKey(selectedRoute) !== routeKey(liveActivity.route)))
   )
+  const liveRouteKey = routeKey(liveRoute)
+  useEffect(() => {
+    sendUnsentPins(liveRoute)
+  }, [liveRouteKey])
   const whereState = useValue(whereStateAtom)
   const whereOpen = Boolean(whereState?.open)
+  // The chooser lists the projects of the agent it creates the chat on (a row's own agent,
+  // or the chosen profile). v1 read the chosen profile's projects for every row.
+  const whereRoute = whereState?.route || selectedRoute
   const selection = useValue(selectionAtom)
   const selectMode = Boolean(selection?.active)
-  const isAll = view === 'all'
 
-  // Warm the Timeline as soon as a profile is chosen, so the switch is instant.
+  const tab = useValue(navTabAtom)
+  const askedOnly = useValue(askedOnlyAtom)
+  const pinnedOnly = useValue(pinnedOnlyAtom)
+  // The agent of the Decisions and Notes tabs. It can be another one than the window's own agent.
+  const agent = useRestAgent()
+  const engineRoute = normalizeRoutes(catalog.routes).find(route => agentOwnsRoute(agent, route)) || null
+  const decisions = useQuery(decisionsQuery(agent))
+  const health = useQuery(engineHealthQuery(agent))
+  const engineActive = health.data === 'engine'
+  // The last good answer counts: one failed poll must not close a tab while the user writes in it.
+  const hasDecisions = Boolean(decisions.data)
+  const openCount = hasDecisions ? (decisions.data.open || []).length : 0
+  const askedSessions = hasDecisions ? decisions.data.sessions || {} : null
+  const showDecisions = hasDecisions && tab === 'decisions'
+  const showNotes = hasDecisions && tab === 'notes'
+  const showChats = !showDecisions && !showNotes
+  // Asked me and Pinned filter the All agents list; Projects and Timeline do not read them.
+  const showAsked = showChats && isAll && Boolean(openCount)
+
+  // Warm the Timeline as soon as a profile is chosen in Projects, so the switch is instant.
+  // Not in All agents: v2 opens there and must not spend a session.list it may never show.
   const selectedRouteKey = routeKey(selectedRoute)
   useEffect(() => {
-    prefetchTimeline(selectedRoute)
-  }, [selectedRouteKey])
+    if (!isAll) prefetchTimeline(selectedRoute)
+  }, [selectedRouteKey, isAll])
 
-  // WhereDialog starts the session on this route, so its project list comes from the same one:
-  // a row in All agents can belong to another machine than the selected profile.
-  const whereRoute = whereState?.route || selectedRoute
+  // The project list for the Where chooser, read only while it is open.
   const projectsQuery = useQuery({
-    queryKey: queryKey('where-projects', whereRoute),
-    queryFn: () => requestForRoute(whereRoute, 'projects.tree'),
+    queryKey: queryKey('projects-list', whereRoute),
+    queryFn: () => fetchProjectList(whereRoute),
     enabled: Boolean(whereRoute && whereOpen),
     staleTime: ROUTE_CACHE_TTL_MS
   })
-  const availableProjects = (projectsQuery.data?.projects || [])
+  const availableProjects = projectsQuery.data?.projects || []
+
+  const refreshChats = () => {
+    if (isAll) {
+      // A machine that was offline comes back only with a new read of the machine list.
+      void catalog.refresh()
+      refreshAllRecent()
+    } else if (selectedRoute) invalidateRoute(selectedRoute)
+    refreshEngineSource()
+  }
+  const refreshTitle = isAll
+    ? 'Refresh chats from all agents, and decisions'
+    : selectedRoute ? `Refresh ${routeLabel(selectedRoute)}, and decisions` : 'Choose a profile first'
+
+  const browser = isAll
+    ? (hasAll
+        ? jsx(AllRecentBrowser, { routes: catalog.routes, catalog: { status: catalog.status, error: catalog.error }, liveActivity, askedSessions, askedAgent: agent, askedOnly: askedOnly && Boolean(openCount), pinnedOnly }, 'all-recent')
+        : jsx('div', { className: `${hintStyle} p-3`, children: 'This Desktop is too old for the all-agents list (it needs Hermes Desktop v1.0.0 or later). Choose Projects or Timeline.' }))
+    : selectedRoute
+      ? (view === 'projects'
+          ? jsx(ProjectBrowser, { route: selectedRoute, liveActivity, askedSessions, askedAgent: agent }, routeKey(selectedRoute))
+          : jsx(SessionBrowser, { route: selectedRoute, liveActivity, askedSessions, askedAgent: agent }, routeKey(selectedRoute)))
+      : jsx('div', { className: `${hintStyle} p-3`, children: catalog.error || 'Choose a profile to browse.' })
 
   return jsxs('div', {
     className: 'flex h-full min-h-0 flex-col bg-(--ui-bg-primary) text-(--ui-text-primary)',
     children: [
-      onClose ? jsxs('div', {
+      jsxs('div', {
         className: 'flex items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-2.5 py-1.5',
         children: [
-          jsx('span', { className: 'text-[0.8125rem] font-semibold text-(--ui-text-primary)', children: 'Navigator' }),
-          jsx('button', {
-            type: 'button',
-            className: chipBtn,
-            'aria-label': 'Close Navigator',
-            title: 'Close Navigator',
-            onClick: onClose,
-            children: jsx(Codicon, { name: 'close', size: '0.875rem' })
+          jsxs('div', {
+            className: 'flex items-center gap-1.5',
+            children: [
+              jsx('span', { className: 'text-[0.8125rem] font-semibold text-(--ui-text-primary)', children: 'Navigator' })
+            ]
+          }),
+          jsxs('div', {
+            className: 'flex items-center gap-1',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: chipBtn,
+                disabled: showChats && (isAll ? !hasAll : !selectedRoute),
+                title: showChats ? refreshTitle : 'Refresh decisions and notes',
+                onClick: () => (showChats ? refreshChats() : refreshEngineSource()),
+                children: jsx(IconOr, { icon: 'RefreshCw', glyph: '↻' })
+              }),
+              onClose ? jsx('button', {
+                type: 'button',
+                className: chipBtn,
+                'aria-label': 'Close Navigator',
+                title: 'Close Navigator',
+                onClick: onClose,
+                children: jsx(Codicon, { name: 'close', size: '0.875rem' })
+              }) : null
+            ]
           })
         ]
+      }),
+      hasDecisions ? jsxs('div', {
+        className: 'flex items-center gap-1 border-b border-(--ui-stroke-secondary) px-2.5 py-1.5',
+        role: 'tablist',
+        children: [
+          jsx('button', { type: 'button', role: 'tab', 'aria-selected': showChats, ...segmentProps(showChats), onClick: () => navTabAtom.set('chats'), children: 'Chats' }),
+          jsx('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': showDecisions,
+            ...segmentProps(showDecisions),
+            title: engineActive ? 'Questions that wait on you, and what happened to the rest' : 'Questions that wait on you, and what happened to the rest (from Pad)',
+            onClick: () => navTabAtom.set('decisions'),
+            children: openCount ? `Decisions ❓${openCount}` : 'Decisions'
+          }),
+          jsx('button', { type: 'button', role: 'tab', 'aria-selected': showNotes, ...segmentProps(showNotes), title: 'Your own notes, with self-destruct timers', onClick: () => navTabAtom.set('notes'), children: 'Notes' }),
+          showAsked ? jsx('button', {
+            type: 'button',
+            className: 'ml-auto ' + (askedOnly ? segActive : segIdle),
+            style: askedOnly ? segActiveStyle : undefined,
+            'aria-pressed': askedOnly,
+            title: 'Show only chats with a question that waits on you',
+            onClick: () => askedOnlyAtom.set(!askedOnly),
+            children: 'Asked me'
+          }) : null,
+          engineActive && !showChats ? jsx(NavMenu, { push: !showAsked, agent }) : null
+        ]
       }) : null,
-      isAll ? null : jsx(ProfileSelector, { catalog, activeRoute }),
-      jsxs('div', {
+      showChats && !isAll ? jsx(ProfileSelector, { catalog, activeRoute }) : null,
+      showChats ? jsxs('div', {
         className: 'flex flex-col gap-2 border-b border-(--ui-stroke-secondary) p-2.5',
         children: [
           jsxs('div', {
@@ -4222,10 +6040,13 @@ function NavigatorShell({ onClose } = {}) {
             children: [
               jsxs('div', {
                 className: 'flex items-center gap-1 rounded-md bg-(--ui-bg-subtle) p-0.5',
+                role: 'group',
+                'aria-label': 'Chats view',
                 children: [
                   jsx('button', {
                     type: 'button',
                     ...segmentProps(isAll),
+                    'aria-pressed': isAll,
                     title: 'The newest chats from every agent, one list',
                     onClick: () => setView('all'),
                     children: 'All agents'
@@ -4233,12 +6054,15 @@ function NavigatorShell({ onClose } = {}) {
                   jsx('button', {
                     type: 'button',
                     ...segmentProps(view === 'projects'),
+                    'aria-pressed': view === 'projects',
+                    title: 'The projects of the profile chosen below, each with its chats',
                     onClick: () => setView('projects'),
                     children: 'Projects'
                   }),
                   jsx('button', {
                     type: 'button',
                     ...segmentProps(view === 'sessions'),
+                    'aria-pressed': view === 'sessions',
                     title: 'The chats of the profile chosen below, newest activity first',
                     onClick: () => setView('sessions'),
                     children: 'Timeline'
@@ -4260,83 +6084,98 @@ function NavigatorShell({ onClose } = {}) {
                   jsx('button', {
                     type: 'button',
                     className: chipBtn,
+                    // Off in All agents, as in v1: that view shows no profile, so + would open on a
+                    // profile picked earlier in Projects or Timeline (preview.8).
                     disabled: !selectedRoute || isAll,
-                    title: 'New session (choose location)',
-                    onClick: () => openWhereDialog(selectedRoute),
+                    title: isAll
+                      ? 'New session: pick Projects or Timeline to choose the profile'
+                      : selectedRoute ? `New session (choose location) on ${routeLabel(selectedRoute)}` : 'Choose a profile first',
+                    onClick: () => !isAll && openWhereDialog(selectedRoute),
                     children: jsx(Codicon, { name: 'add', size: '0.875rem' })
-                  }),
-                  jsx('button', {
-                    type: 'button',
-                    className: chipBtn,
-                    disabled: !isAll && !selectedRoute,
-                    title: isAll ? 'Refresh recent chats from all agents' : selectedRoute ? `Refresh ${routeLabel(selectedRoute)}` : 'Choose a profile first',
-                    onClick: () => (isAll ? refreshAllRecent() : selectedRoute && invalidateRoute(selectedRoute)),
-                    children: jsx(IconOr, { icon: 'RefreshCw', glyph: '↻' })
                   })
                 ]
               })
             ]
           }),
-          jsx('input', {
-            type: 'search',
-            placeholder: 'Filter sessions or projects…',
-            value: q,
-            onChange: (e) => queryAtom.set(e.target.value),
-            className: 'w-full rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-2.5 py-1 text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-quaternary) focus:border-(--ui-accent)'
+          jsxs('div', {
+            className: 'flex items-center gap-1.5',
+            children: [
+              jsx('input', {
+                type: 'search',
+                placeholder: isAll ? 'Filter chats, or #tag…' : 'Filter sessions or projects, or #tag…',
+                value: q,
+                onChange: (e) => queryAtom.set(e.target.value),
+                className: 'min-w-0 flex-1 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-subtle) px-2.5 py-1 text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-quaternary) focus:border-(--ui-accent)'
+              }),
+              isAll ? jsxs('button', {
+                type: 'button',
+                ...segmentProps(pinnedOnly),
+                className: 'inline-flex shrink-0 items-center gap-1 ' + (pinnedOnly ? segActive : segIdle),
+                'aria-pressed': pinnedOnly,
+                title: pinnedOnly
+                  ? 'Showing pinned chats only (click to show all chats)'
+                  : 'Show only pinned chats across all agents',
+                onClick: () => setPinnedOnly(!pinnedOnly),
+                children: [
+                  jsx(Codicon, { name: 'pin', size: '0.75rem' }),
+                  jsx('span', { children: 'Pinned' })
+                ]
+              }) : null
+            ]
           }),
           isAll ? null : jsx(SavedViewsBar, { route: selectedRoute }, routeKey(selectedRoute) || 'no-route')
         ]
-      }),
-      selectMode && selectedRoute && !isAll ? jsx(BulkBar, { route: selectedRoute }, routeKey(selectedRoute)) : null,
+      }) : null,
+      showChats && selectMode && selectedRoute && !isAll ? jsx(BulkBar, { route: selectedRoute }, routeKey(selectedRoute)) : null,
       jsx(LiveActivityBar, { liveActivity, showScope: showLiveScope }),
       jsx(WhereDialog, {
         open: whereOpen,
         onOpenChange: (val) => {
           if (!val) closeWhereDialog()
-          else openWhereDialog(selectedRoute)
+          else openWhereDialog(whereRoute)
         },
         projects: availableProjects,
         route: whereRoute
       }),
-      jsxs(ContextMenu, {
-        children: [
-          jsx(ContextMenuTrigger, {
-            asChild: true,
-            children: jsx('div', {
-              className: 'min-h-0 flex flex-1 flex-col overflow-hidden',
-              children: isAll
-                ? jsx(AllRecentBrowser, { routes: catalog.routes, liveActivity }, 'all-recent')
-                : selectedRoute
-                  ? (view === 'projects'
-                      ? jsx(ProjectBrowser, { route: selectedRoute, liveActivity }, routeKey(selectedRoute))
-                      : jsx(SessionBrowser, { route: selectedRoute, liveActivity }, routeKey(selectedRoute)))
-                  : jsx('div', { className: `${hintStyle} p-3`, children: catalog.error || 'Choose a profile to browse.' })
-            })
-          }),
-          jsxs(ContextMenuContent, {
-            className: 'w-48',
+      showChats
+        ? jsxs(ContextMenu, {
             children: [
-              jsxs(ContextMenuItem, {
-                disabled: !selectedRoute,
-                onSelect: () => selectedRoute && openWhereDialog(selectedRoute),
-                children: [
-                  jsx(Codicon, { name: 'add', size: '0.875rem' }),
-                  jsx('span', { children: 'New session (choose location)…' })
-                ]
+              jsx(ContextMenuTrigger, {
+                asChild: true,
+                children: jsx('div', { className: 'min-h-0 flex flex-1 flex-col overflow-hidden', children: browser })
               }),
-              jsx(ContextMenuSeparator, {}),
-              jsxs(ContextMenuItem, {
-                disabled: !selectedRoute,
-                onSelect: () => selectedRoute && invalidateRoute(selectedRoute),
+              jsxs(ContextMenuContent, {
+                className: 'w-48',
                 children: [
-                  jsx(Codicon, { name: 'refresh', size: '0.875rem' }),
-                  jsx('span', { children: 'Refresh' })
+                  jsxs(ContextMenuItem, {
+                    // Off in All agents for the same reason as + (a row's own menu names its agent).
+                    disabled: !selectedRoute || isAll,
+                    onSelect: () => selectedRoute && !isAll && openWhereDialog(selectedRoute),
+                    children: [
+                      jsx(Codicon, { name: 'add', size: '0.875rem' }),
+                      jsx('span', { children: 'New session (choose location)…' })
+                    ]
+                  }),
+                  jsx(ContextMenuSeparator, {}),
+                  jsxs(ContextMenuItem, {
+                    disabled: isAll ? !hasAll : !selectedRoute,
+                    onSelect: refreshChats,
+                    children: [
+                      jsx(Codicon, { name: 'refresh', size: '0.875rem' }),
+                      jsx('span', { children: 'Refresh' })
+                    ]
+                  })
                 ]
               })
             ]
           })
-        ]
-      })
+        : jsx('div', {
+            className: 'min-h-0 flex flex-1 flex-col overflow-hidden',
+            children: showDecisions
+              ? jsx(DecisionsPanel, {}, 'decisions')
+              : jsx(NotesPanel, { engineActive, routes: catalog.routes, engineRoute }, 'notes')
+          }),
+      engineActive ? jsx(NavDialogs, {}) : null
     ]
   })
 }
@@ -4346,7 +6185,7 @@ function NavigatorShell({ onClose } = {}) {
 export default {
   id: ID,
   name: 'Sidebar Navigator',
-  description: 'Uncapped project session browser with inner scrolling and instant search.',
+  description: 'Every chat from every agent in one list, projects and a timeline, what waits on you, notes, and your tags.',
   defaultEnabled: true,
 
   register(ctx) {
@@ -4357,8 +6196,11 @@ export default {
     if (typeof window !== 'undefined') {
       ctx.addEventListener?.(window, 'storage', (event) => {
         if (!event?.key || String(event.key).includes(`hermes.plugin.${ID}.`)) {
+          pluginStorage.clear?.()
           invalidateTagsCache()
+          hydratePinnedOnly()
           bumpTagsRevision()
+          bumpPinsRevision()
           bumpViewsRevision()
         }
       })
@@ -4366,6 +6208,16 @@ export default {
 
     // Hot prompt-cache flags come from the usage events the Desktop already receives: no RPC, no account refresh.
     for (const type of CACHE_WARM_EVENT_TYPES) ctx.onEvent?.(type, recordCacheWarmth)
+    for (const type of ALL_RECENT_EVENT_TYPES) ctx.onEvent?.(type, refreshAllRecentSoon)
+
+    // Decisions: Pad (or, after the switch, the own engine) announces each change; refetch
+    // then, and on window focus.
+    ctx.onEvent?.(PAD_CHANGED_EVENT, () => refreshDecisions())
+    ctx.onEvent?.(ENGINE_CHANGED_EVENT, () => {
+      refreshDecisions()
+      refreshNotes()
+    })
+    if (typeof window !== 'undefined') ctx.addEventListener?.(window, 'focus', () => refreshDecisions())
 
     // 1. Layout Pane: Can be docked on the left rail or stacked alongside sessions
     ctx.register({
@@ -4406,7 +6258,26 @@ export default {
         keywords: ['recent', 'recents', 'all', 'agents', 'profiles', 'latest', 'navigator'],
         action: 'navigator.all-recent',
         run: () => {
+          // The list lives in the Chats tab; from Decisions or Notes it would stay hidden (preview.8).
+          navTabAtom.set('chats')
           setView('all')
+          host.navigate('/navigator')
+        }
+      }
+    })
+    ctx.register({
+      id: 'palette-open-pinned',
+      area: PALETTE_AREA,
+      data: {
+        id: 'navigator.pinned',
+        label: 'Sidebar Navigator: Pinned Chats From All Agents',
+        keywords: ['pinned', 'pin', 'focus', 'agents', 'orchestrate', 'navigator'],
+        action: 'navigator.pinned',
+        run: () => {
+          navTabAtom.set('chats')
+          // Pinned filters the All agents view; Projects and Timeline do not read it (preview.7).
+          setView('all')
+          setPinnedOnly(true)
           host.navigate('/navigator')
         }
       }

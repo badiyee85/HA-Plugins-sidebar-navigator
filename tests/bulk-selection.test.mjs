@@ -5,10 +5,12 @@ import {
   BulkBar,
   SelectBox,
   SessionRow,
+  archiveSession,
   bulkMutate,
   focusAtom,
   bulkTag,
   addToSelection,
+  partitionBusy,
   removeFromSelection,
   runBulk,
   selectionAtom,
@@ -34,6 +36,12 @@ const legacy = (profile = 'default') => ({
   profile,
   targetProfile: profile
 })
+const remote = {
+  connectionId: 'other-machine',
+  mode: 'remote',
+  profile: 'default',
+  targetProfile: 'default'
+}
 const EMPTY = { active: false, routeKey: '', ids: [] }
 
 function walk(node, visit) {
@@ -96,26 +104,67 @@ test('runBulk continues past a failing item and reports each outcome', async () 
   assert.equal(result.failed[0].error.message, 'boom')
 })
 
-// What a gateway answers when no chat is open: the running check of a batch.
-const noneOpen = method => (method === 'session.active_list' ? { sessions: [] } : undefined)
+test('partitionBusy skips running sessions on local routes only', () => {
+  reset()
+  host.state.busyBySession.set({ s2: true })
+  assert.deepEqual(partitionBusy(['s1', 's2', 's3'], legacy()), { runnable: ['s1', 's3'], skipped: ['s2'] })
+  // Busy state is only observable for the local profile; remote ids pass through.
+  assert.deepEqual(partitionBusy(['s1', 's2'], remote), { runnable: ['s1', 's2'], skipped: [] })
+})
 
-test('bulkMutate archive archives each session once and prunes the selection', async () => {
+// What a gateway answers when no chat is open. A chat in `refuse` gets that error for its archive.
+function idleBackend(calls, record = (method, params) => [method, params], refuse = {}) {
+  return (method, params) => {
+    calls.push(record(method, params))
+    if (method === 'session.archive' && refuse[params.session_id]) throw new Error(refuse[params.session_id])
+    return method === 'session.active_list' ? { sessions: [] } : {}
+  }
+}
+const archiveCall = id => ['session.archive', { session_id: id, archived: true }]
+
+test('bulkMutate archive archives (not hides) each session through the row archive path and prunes the selection', async () => {
   reset()
   const route = legacy()
   const calls = []
-  setRouteMockHandler((method, params) => {
-    if (method === 'session.archive') calls.push([method, params])
-    return noneOpen(method) ?? {}
-  })
+  setRouteMockHandler(idleBackend(calls))
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2', 's3']))
 
   const outcome = await bulkMutate('archive', ['s1', 's2', 's3'], route)
 
-  assert.deepEqual(calls, ['s1', 's2', 's3'].map(id => ['session.archive', { session_id: id, archived: true }]))
+  assert.deepEqual(calls, [['session.active_list', {}], ...['s1', 's2', 's3'].map(archiveCall)], 'one roster read for the batch (preview.8), then one call for each chat (preview.12)')
+  assert.ok(!calls.some(([method]) => method === 'session.set_hidden'), 'v1 hid the chats; preview.7 archives them')
   assert.deepEqual(outcome.done, ['s1', 's2', 's3'])
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [], 'completed ids leave the selection')
   assert.equal(host.lastNotification.kind, 'success')
   assert.match(host.lastNotification.message, /Archived 3 sessions/)
+})
+
+test('bulk archive unpins each archived chat on the active agent, as the row Archive does', async () => {
+  reset()
+  const route = legacy()
+  const pins = []
+  const priorSessions = host.sessions
+  host.sessions = { pin: (id, value) => pins.push([id, value]) }
+  try {
+    setRouteMockHandler(idleBackend([]))
+    await bulkMutate('archive', ['p1', 'p2'], route)
+    assert.deepEqual(pins, [['p1', false], ['p2', false]])
+  } finally {
+    host.sessions = priorSessions
+  }
+})
+
+test('bulk archive keeps a chat whose archive the backend refuses selected, and reports it', async () => {
+  reset()
+  const route = legacy()
+  const calls = []
+  setRouteMockHandler(idleBackend(calls, method => method, { bad: 'unknown method: session.archive' }))
+  selectionAtom.set(addToSelection(EMPTY, route, ['ok', 'bad']))
+  const outcome = await bulkMutate('archive', ['ok', 'bad'], route)
+  assert.deepEqual(outcome.done, ['ok'])
+  assert.deepEqual(outcome.failed.map(f => f.id), ['bad'])
+  assert.deepEqual(selectionFor(selectionAtom.get(), route), ['bad'])
+  assert.deepEqual(calls, ['session.active_list', 'session.archive', 'session.archive'], 'no hide instead, and no chat is opened')
 })
 
 test('bulkMutate keeps failed and skipped sessions selected so they can be retried', async () => {
@@ -146,13 +195,10 @@ test('bulkMutate move targets the project directory for every session', async ()
   reset()
   const route = legacy()
   const calls = []
-  setRouteMockHandler((method, params) => {
-    calls.push([method, params])
-    return noneOpen(method) ?? {}
-  })
+  setRouteMockHandler(idleBackend(calls))
   await bulkMutate('move', ['a', 'b'], route, { cwd: '/work/proj' })
   assert.deepEqual(calls, [
-    ['session.active_list', {}],
+    ['session.active_list', {}], // preview.8: one roster read, so a running chat is skipped
     ['session.workspace.move', { session_key: 'a', cwd: '/work/proj' }],
     ['session.workspace.move', { session_key: 'b', cwd: '/work/proj' }]
   ])
@@ -161,7 +207,7 @@ test('bulkMutate move targets the project directory for every session', async ()
 test('deleting the focused session navigates away; deleting others does not', async () => {
   reset()
   const route = legacy()
-  setRouteMockHandler(method => noneOpen(method) ?? {})
+  setRouteMockHandler(idleBackend([]))
   // Legacy routes match a focused owner that has no connection id.
   const priorOwner = host.state.focusedSessionOwner.get()
   host.state.focusedSessionOwner.set({ connectionId: '', profile: 'default' })
@@ -231,24 +277,23 @@ test('BulkBar disables actions until something is selected and shows the count',
     const [btn] = buttons(some).filter(b => b.props.title?.startsWith(title))
     assert.equal(btn.props.disabled, false, `${title} enabled with a selection`)
   }
-  assert.ok(find(some, n => n.props?.children === '2 selected').length === 1)
+  // No row is mounted here, so both ticked chats are not in a list (preview.9).
+  assert.ok(find(some, n => n.props?.children === '2 selected · 2 not shown').length === 1)
 })
 
 test('BulkBar buttons reach the backend through the production path', async () => {
   reset()
   const route = legacy()
   const calls = []
-  setRouteMockHandler((method, params) => {
-    if (['session.archive', 'session.set_hidden', 'session.delete'].includes(method)) calls.push([method, params.session_id])
-    return noneOpen(method) ?? {}
-  })
+  setRouteMockHandler(idleBackend(calls, (method, params) => [method, params?.session_id]))
   selectionAtom.set(addToSelection(EMPTY, route, ['s1', 's2']))
   const bar = BulkBar({ route })
 
   const archive = find(bar, n => n.type === 'button' && n.props.title?.startsWith('Archive'))[0]
   archive.props.onClick() // fire-and-forget in the UI, so wait for the batch to settle
   await settle()
-  assert.deepEqual(calls, [['session.archive', 's1'], ['session.archive', 's2']])
+  assert.deepEqual(calls.filter(([method]) => method === 'session.archive'), [['session.archive', 's1'], ['session.archive', 's2']])
+  assert.ok(!calls.some(([method]) => method === 'session.set_hidden'))
   assert.deepEqual(selectionFor(selectionAtom.get(), route), [])
 
   // Delete is only reachable through the confirm dialog's onConfirm.
@@ -257,7 +302,7 @@ test('BulkBar buttons reach the backend through the production path', async () =
   const confirm = find(BulkBar({ route }), n => n.props?.destructive === true)[0]
   assert.equal(calls.length, 0, 'opening the dialog alone deletes nothing')
   await confirm.props.onConfirm()
-  assert.deepEqual(calls, [['session.delete', 's3']])
+  assert.deepEqual(calls, [['session.active_list', undefined], ['session.delete', 's3']], 'one roster read (preview.8), then the delete')
 })
 
 test('SessionRow shows a checkbox and toggles instead of opening while in select mode', () => {
@@ -277,3 +322,66 @@ test('SessionRow shows a checkbox and toggles instead of opening while in select
   assert.deepEqual(selectionFor(selectionAtom.get(), route), ['s1'])
   assert.equal(host.lastOpenedSession, undefined, 'row click selected rather than opened')
 })
+
+
+// preview.8 (N2): the route's own roster decides what is running, on any machine (the Desktop busy
+// map is keyed by runtime id and only covers the window's machine).
+test('bulk actions skip chats that the route’s roster reports running, also on a remote route', async () => {
+  reset()
+  const sent = []
+  setRouteMockHandler((method, params) => {
+    sent.push([method, params])
+    if (method === 'session.active_list') {
+      return { sessions: [
+        { id: 'rt-a', session_key: 'busy-a', status: 'working' },
+        { id: 'rt-b', session_key: 'busy-b', status: 'waiting' },
+        { id: 'rt-c', session_key: 'idle-c', status: 'idle' }
+      ] }
+    }
+    return {}
+  })
+  const outcome = await bulkMutate('delete', ['busy-a', 'busy-b', 'idle-c', 'stored-d'], remote)
+  assert.deepEqual(outcome.skipped, ['busy-a', 'busy-b'], 'working and waiting are turns in flight')
+  assert.deepEqual(outcome.done, ['idle-c', 'stored-d'])
+  const deleted = sent.filter(([m]) => m === 'session.delete').map(([, p]) => p.session_id)
+  assert.deepEqual(deleted, ['idle-c', 'stored-d'], 'nothing is sent for a running chat')
+  assert.match(host.lastNotification.message, /2 skipped \(running\)/)
+})
+
+// preview.12: without the list, Navigator cannot know which chats run. It changes nothing and says so.
+for (const [answer, reply] of [
+  ['the read fails', () => { throw new Error('gateway is away') }],
+  ['the answer has no list', () => ({})]
+]) {
+  test(`the running chats cannot be read (${answer}): Move, Archive and Delete change nothing and say so`, async () => {
+    const calls = []
+    const backend = method => {
+      calls.push(method)
+      return method === 'session.active_list' ? reply() : {}
+    }
+    for (const [action, title] of [['move', null], ['archive', 'Archive the selected'], ['delete', null]]) {
+      reset()
+      calls.length = 0
+      setRouteMockHandler(backend)
+      selectionAtom.set(addToSelection(EMPTY, legacy(), ['s1', 's2']))
+      if (title) {
+        // Through the button: the bar shows the error.
+        find(BulkBar({ route: legacy() }), n => n.type === 'button' && n.props.title?.startsWith(title))[0].props.onClick()
+        await settle()
+        assert.match(String(host.lastNotificationError?.err?.message), /which chats are running, so nothing was changed/)
+      } else {
+        await assert.rejects(() => bulkMutate(action, ['s1', 's2'], legacy(), { cwd: '/dummy/b' }), /which chats are running, so nothing was changed/)
+      }
+      assert.deepEqual(calls, ['session.active_list'], action)
+      assert.deepEqual(selectionFor(selectionAtom.get(), legacy()), ['s1', 's2'], `${action}: the chats stay ticked`)
+      assert.equal(host.lastNotification, undefined, 'no success message')
+    }
+
+    reset()
+    calls.length = 0
+    setRouteMockHandler(backend)
+    await archiveSession('s1', legacy())
+    assert.deepEqual(calls, ['session.active_list'], 'the row Archive too')
+    assert.match(String(host.lastNotificationError?.err?.message), /nothing was changed/)
+  })
+}

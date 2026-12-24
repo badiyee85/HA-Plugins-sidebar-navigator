@@ -17,7 +17,8 @@ test('A1 row Archive archives the chat and does not hide it', async () => {
   await settle()
   assert.deepEqual(gw.hidden, [], 'session.set_hidden removes the chat from both lists')
   assert.deepEqual(gw.archived, ['s1'])
-  assert.deepEqual(gw.calls, [['session.archive', { session_id: 's1', archived: true }]], 'no resume and no close: a close marks the chat ended')
+  assert.deepEqual(gw.calls, [['session.active_list', {}], ['session.archive', { session_id: 's1', archived: true }]],
+    'the running check, then the archive; no resume and no close: a close marks the chat ended')
   assert.equal(host.lastNotification?.message, 'Session archived')
 })
 

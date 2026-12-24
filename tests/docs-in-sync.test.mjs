@@ -14,7 +14,8 @@ const field = (yaml, key) => yaml.match(new RegExp(`^${key}:\\s*"?([^"\\n]+)"?\\
 const manifestVersion = field(read('desktop-plugin/plugin.yaml'), 'version')
 
 test('the manifest has a semantic version', () => {
-  assert.match(manifestVersion ?? '', /^\d+\.\d+\.\d+$/)
+  // SemVer 2.0 section 9: a pre-release identifier may contain hyphens (3.0.0-dev).
+  assert.match(manifestVersion ?? '', /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/)
 })
 
 test('CHANGELOG.md leads with the manifest version, dated', () => {

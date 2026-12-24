@@ -5,8 +5,8 @@
 // so opening a session changed the hook count of that row.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SessionRow, focusAtom } from '../desktop-plugin/desktop/plugin.js'
-import { host } from './sdk-stub.mjs'
+import { ProjectCard, SessionRow, focusAtom } from '../desktop-plugin/desktop/plugin.js'
+import { host, setQueryMock } from './sdk-stub.mjs'
 import { hookSequence, storeReadsWithoutStore } from './hook-counter.mjs'
 
 const route = { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' }
@@ -60,5 +60,24 @@ test('SessionRow keeps its hook order on a Desktop that has no focused busy flag
     assert.equal(idle.missingStores + focused.missingStores, 0, 'every hook read got a store')
   } finally {
     host.state.busy = original
+  }
+})
+
+
+// preview.8 (N1): an older Desktop has no host.state.busyBySession. The real useValue throws on a
+// missing store, so every row and project card (and the Navigator under them) went blank.
+test('SessionRow and ProjectCard read no missing store on a Desktop without busyBySession', () => {
+  const original = host.state.busyBySession
+  setQueryMock(() => ({ status: 'pending', data: null }))
+  try {
+    delete host.state.busyBySession
+    hookSequence(() => SessionRow({ session, focused: false, route, allProjects: [] }))
+    assert.equal(storeReadsWithoutStore(), 0, 'SessionRow')
+    const project = { id: 'p', label: 'P', path: '/p', sessionCount: 1, previewSessions: [session] }
+    hookSequence(() => ProjectCard({ project, allProjects: [project], currentId: '', filterQuery: '', route }))
+    assert.equal(storeReadsWithoutStore(), 0, 'ProjectCard')
+  } finally {
+    host.state.busyBySession = original
+    setQueryMock(null)
   }
 })

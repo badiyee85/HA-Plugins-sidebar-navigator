@@ -1,0 +1,35 @@
+{
+  "public 0.12.2": {
+    "hermes.plugin.ha-sidebar-navigator.colors.v2.local.default": "{\"chat-1\":\"#3366ff\"}",
+    "hermes.plugin.ha-sidebar-navigator.pins.v2.local.default": "[\"chat-3\"]",
+    "hermes.plugin.ha-sidebar-navigator.pins.v2.machine-b.work": "[\"chat-1\"]",
+    "hermes.plugin.ha-sidebar-navigator.sessionTags.v2.local.default": "{\"chat-1\":[\"work\",\"urgent\"],\"chat-2\":[\"later\"]}",
+    "hermes.plugin.ha-sidebar-navigator.sessionTags.v2.machine-b.work": "{\"chat-9\":[\"remote\"]}",
+    "hermes.plugin.ha-sidebar-navigator.unread.v2.local.default": "[\"chat-2\"]",
+    "hermes.plugin.ha-sidebar-navigator.views.v2.local.default": "[{\"id\":\"vmjaesxrc1\",\"name\":\"Work\",\"query\":\"#work\",\"mode\":\"projects\"},{\"id\":\"vmjaesyj42\",\"name\":\"Late\",\"query\":\"#later\",\"mode\":\"sessions\"}]"
+  },
+  "public 0.12.2, then preview 12": {
+    "hermes.plugin.ha-sidebar-navigator.colors.v2.local.default": "{\"chat-1\":\"#3366ff\"}",
+    "hermes.plugin.ha-sidebar-navigator.pins.v2.local.default": "[\"chat-3\"]",
+    "hermes.plugin.ha-sidebar-navigator.pins.v2.machine-b.work": "[\"chat-1\"]",
+    "hermes.plugin.ha-sidebar-navigator.sessionTags.v2.local.default": "{\"chat-1\":[\"work\",\"urgent\"],\"chat-2\":[\"later\"]}",
+    "hermes.plugin.ha-sidebar-navigator.sessionTags.v2.machine-b.work": "{\"chat-9\":[\"remote\"]}",
+    "hermes.plugin.ha-sidebar-navigator.unread.v2.local.default": "[\"chat-2\"]",
+    "hermes.plugin.ha-sidebar-navigator.views.v2.local.default": "[{\"id\":\"vmjaesxrc1\",\"name\":\"Work\",\"query\":\"#work\",\"mode\":\"projects\"},{\"id\":\"vmjaesyj42\",\"name\":\"Late\",\"query\":\"#later\",\"mode\":\"sessions\"}]",
+    "hermes.plugin.sidebar-navigator-v2forked.colors.v2.local.default": "{\"chat-1\":\"#ff6633\",\"chat-6\":\"#33cc66\"}",
+    "hermes.plugin.sidebar-navigator-v2forked.pins.v2.local.default": "[\"chat-4\"]",
+    "hermes.plugin.sidebar-navigator-v2forked.sessionTags.v2.local.default": "{\"chat-1\":[\"work\"],\"chat-2\":[\"later\"],\"chat-5\":[\"new\"]}",
+    "hermes.plugin.sidebar-navigator-v2forked.ui.pinnedOnly": "true",
+    "hermes.plugin.sidebar-navigator-v2forked.unread.v2.local.default": "[\"chat-7\"]",
+    "hermes.plugin.sidebar-navigator-v2forked.v1TagsImported.v2.local.default": "true",
+    "hermes.plugin.sidebar-navigator-v2forked.views.v2.local.default": "[{\"id\":\"vmjaeszaw1\",\"name\":\"work\",\"query\":\"#work report\",\"mode\":\"sessions\"},{\"id\":\"vmjaet02o2\",\"name\":\"Mine\",\"query\":\"#new\",\"mode\":\"projects\"}]"
+  },
+  "preview 12 only": {
+    "hermes.plugin.sidebar-navigator-v2forked.colors.v2.local.default": "{\"chat-1\":\"#3366ff\"}",
+    "hermes.plugin.sidebar-navigator-v2forked.pins.v2.local.default": "[\"chat-1\"]",
+    "hermes.plugin.sidebar-navigator-v2forked.sessionTags.v2.local.default": "{\"chat-1\":[\"solo\"]}",
+    "hermes.plugin.sidebar-navigator-v2forked.sessionTags.v2.machine-b.work": "{\"chat-9\":[\"away\"]}",
+    "hermes.plugin.sidebar-navigator-v2forked.unread.v2.local.default": "[\"chat-2\"]",
+    "hermes.plugin.sidebar-navigator-v2forked.views.v2.local.default": "[{\"id\":\"vmjaet0ug3\",\"name\":\"Solo\",\"query\":\"#solo\",\"mode\":\"projects\"}]"
+  }
+}

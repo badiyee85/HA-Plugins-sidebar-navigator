@@ -55,11 +55,11 @@ test('the active Projects / Timeline tab uses the Desktop active-control colours
 test('the chosen profile chip uses the Desktop active-control colours', () => {
   const routes = [
     { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
-    { connectionId: 'local', mode: 'local', profile: 'tabby', targetProfile: 'tabby' }
+    { connectionId: 'local', mode: 'local', profile: 'writer', targetProfile: 'writer' }
   ]
   const tree = ProfileSelector({ catalog: { status: 'ready', routes, refresh: async () => {} }, activeRoute: routes[0] })
   assertActiveSegment(buttonLabelled(tree, 'default'), 'chosen profile')
-  assertIdleSegment(buttonLabelled(tree, 'tabby'), 'other profile')
+  assertIdleSegment(buttonLabelled(tree, 'writer'), 'other profile')
 })
 
 test('a ticked select box shows its tick in the accent colour on the active-control tint', () => {
