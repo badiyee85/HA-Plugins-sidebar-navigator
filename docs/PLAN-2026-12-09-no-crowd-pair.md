@@ -1,6 +1,6 @@
 # Plan: the two no-crowd pieces (Prepared, not started in code)
 
-Status: PREPARED. the owner approved "gun for the no-crowd ones" on 2026-12-09. Nothing is posted upstream.
+Status: PREPARED. The owner approved "gun for the no-crowd ones" on 2026-12-09. Nothing is posted upstream.
 Workspace: ~/projects/hermes-agent-upstream (separate clone; never edit ~/.hermes/hermes-agent, the live install).
 
 ## Mission
@@ -11,7 +11,7 @@ Workspace: ~/projects/hermes-agent-upstream (separate clone; never edit ~/.herme
 - CORRECTION (after reading the forked session, 2026-12-09): the line "no issue or PR for tags" in earlier chat was WRONG. Tags are requested (#69514 closed COMPLETED 2026-11-28, cause not found; #82760, #87272, #44140, #107115, #66565, #100285) and a tags PR exists: #117168 (fmonera, +1625/-122, 51 files, 0 comments, idle since 2026-09-20). Tags in core are therefore a neglected request with a stale giant PR, not an empty lane. Saved views: none found (weak evidence).
 - Official sidebar has no tags, saved views or plugin filter hook. Searches for a filter hook found 0 issues and 0 PRs. Related open SDK asks to check for overlap: #164083, #157576, #157577, #152528, and PR #118804 (expose All-profiles mode to plugins, open since 2026-09-22).
 - All-profiles toggle: exists in the classic filter menu; not found in the redesigned sidebar code (unverified in the app). All-profiles has many open bugs (#156931, #156182, #149405, #146912), so it is NOT a no-crowd target.
-- Piece B must ship under a NEW plugin name. The old ha-sidebar-navigator entry is being delisted (Teknium confirmed 2026-12-08, "yep that'll do too"); the delist PR is prepared, not opened, and goes out as badiyee85.
+- Piece B must ship under a NEW plugin name. The old ha-sidebar-navigator entry is being delisted (a maintainer confirmed it on 2026-12-08); the delist PR is prepared, not opened, and goes out as badiyee85.
 - Precedent: PR #120916 (teknium1, salvage of #116399) added SESSION_ROW_AREAS + host.sessions. +415/-3 across 8 files (slot component, row wiring, lib, sdk index + test, sdk/sessions.ts, row test, docs). Tracking issue: #116305 (maintainer SDK wishlist, closed).
 - Related open SDK requests: #164083 (export SessionRow), #152528 (read-only session status by id). Check for overlap before the issue text is written.
 - Crowded, do NOT touch: pin/unpin sync (5 issues, 6 open PRs: #161348, #163736, #147934, #157460, #74444, #78281), bulk select (#162102), agent-chip layout (ghgoodreau, #166335), edge-hover (#132491).

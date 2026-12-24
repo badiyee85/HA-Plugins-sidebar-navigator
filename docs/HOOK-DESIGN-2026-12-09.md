@@ -48,7 +48,7 @@ Not covered on purpose: cron list, messaging list, search ranking, the Archived 
 About 3 new files (2 source, 1 test group) and 5 edited files plus docs; target under 300 lines of source diff and about 300 of tests.
 
 ## Push policy (the owner, 2026-12-09)
-Pre-build to a push-ready local branch. Push as badiyee85 only on a trigger (a maintainer reaction on #166455, or a rival PR appearing); hold if a maintainer says no or asks for another shape. the owner confirms the trigger wording before the first push.
+Pre-build to a push-ready local branch. Push as badiyee85 only on a trigger (a maintainer reaction on #166455, or a rival PR appearing); hold if a maintainer says no or asks for another shape. The owner confirms the trigger wording before the first push.
 
 ## My own doubts (attack these)
 D1. Exempting `pinned` inside the classic helper and passing nothing for the portal pinned list: is that really the same behaviour in both shells (classic pins come from `visibleSessions`, portal pins from `pinnedBase`)?
