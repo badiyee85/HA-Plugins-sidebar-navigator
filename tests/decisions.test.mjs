@@ -169,7 +169,7 @@ test('panel: an API error names the agent, and shows nothing else', () => {
   }
 })
 
-test('Asked me keeps only chats with a waiting question; a row shows its ❓ count', () => {
+test('Asked me keeps only chats with a waiting question; a row shows the asking sprite with the count', () => {
   const rows = [
     { session: { id: S1, title: 'Asked chat' }, route },
     { session: { id: 'other', title: 'Quiet chat' }, route }
@@ -186,5 +186,6 @@ test('Asked me keeps only chats with a waiting question; a row shows its ❓ cou
     askedOnlyAtom.set(false)
   }
   const row = SessionRow({ session: { id: S1, title: 'Asked chat' }, route, asked: 2 })
-  assert.match(textOf(row), /❓2/)
+  const sprite = walk(row).find(n => n.type?.name === 'StateSprite')
+  assert.deepEqual([sprite.props.state, sprite.props.count], ['asking', 2])
 })

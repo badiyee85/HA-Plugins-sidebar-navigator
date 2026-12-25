@@ -1,6 +1,6 @@
 // X1: GET /sessions/recent answers for one agent. An old chat of ANOTHER agent that was used again today must
 // show too: when a machine has more chats than one page holds, each of its agents is asked, on its own
-// connection. The number of reads has a bound, and one agent that fails hides no other one.
+// connection. All agents are read, a few at one moment, and one agent that fails hides no other one.
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import * as nav from '../desktop-plugin/desktop/plugin.js'
@@ -109,21 +109,84 @@ test('X1 a page that is not full has every chat: no agent is asked one by one', 
   assert.deepEqual([w.desktop, w.rest.length], [[], 1])
 })
 
-test('X1 the number of reads has a bound, and an answer is used again for 5 minutes', async t => {
+test('K2a a machine with 12 or 31 agents: the old chats of each one show, and at most 9 are read at one moment', async () => {
+  for (const total of [12, 31]) {
+    const names = Array.from({ length: total - 1 }, (_, i) => `agent${i}`)
+    const w = world({ all: { local: page('default') }, agents: { local: Object.fromEntries(names.map(n => [n, [chat(`old-${n}`, n, 5000)]])) }, half: { default: [] } })
+    const give = w.host.listPersistedSessions
+    let now = 0
+    let most = 0
+    w.host.listPersistedSessions = async (route, options) => {
+      if (options.profile === 'all') return give(route, options)
+      most = Math.max(most, ++now)
+      await new Promise(resolve => setTimeout(resolve, 2))
+      now -= 1
+      return give(route, options)
+    }
+    const result = await read(w, [local('default'), ...names.map(local)])
+    assert.deepEqual(result.rows.filter(r => r.session.id.startsWith('old-')).map(label).sort(), names.map(n => `local/${n}/old-${n}`).sort())
+    assert.deepEqual([result.uncovered, w.rest.length, most], [[], 1, 9])
+  }
+})
+
+test('K2b the server half of at most 9 other agents is asked, also after Refresh: Hermes keeps one process for each', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `agent${i}`)
+  const w = world({ all: { local: page('default') }, agents: { local: Object.fromEntries(names.map(n => [n, page(n)])) }, half: { default: [], ...Object.fromEntries(names.map(n => [n, [chat(`old-${n}`, n, 5000)]])) } })
+  const routes = [local('default'), ...names.map(local)]
+  const asked = new Set()
+  for (const again of [() => {}, nav.refreshAllRecent, () => nav.invalidateRoute(local('agent11'))]) {
+    again()
+    const result = await read(w, routes)
+    w.rest.forEach(path => asked.add(path))
+    assert.deepEqual(result.uncovered, ['agent9', 'agent10', 'agent11'], 'the panel names the agents whose old chats can be missing')
+    assert.equal(result.rows.filter(r => r.session.id.startsWith('old-')).length, 9)
+    assert.ok(result.rows.some(r => r.session.id === 'agent11-0'), 'the newest chats of these agents show')
+  }
+  assert.equal(asked.size, 10, 'the agent in focus and 9 others')
+})
+
+test('K2c agents that do not answer hold the list back for 5 seconds in all, and a Refresh does not read twice', { timeout: 10_000 }, async t => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  t.after(() => mock.timers.reset())
+  const names = Array.from({ length: 20 }, (_, i) => `agent${i}`)
+  const w = world({ all: { local: page('default') }, half: { default: [] } })
+  const give = w.host.listPersistedSessions
+  const waiting = []
+  let started = 0
+  w.host.listPersistedSessions = (route, options) => {
+    if (options.profile === 'all') return give(route, options)
+    started += 1
+    return new Promise(resolve => waiting.push(() => resolve({ sessions: [chat(`old-${options.profile}`, options.profile, 5000)] })))
+  }
+  const routes = [local('default'), ...names.map(local)]
+  const turn = async () => { for (let i = 0; i < 30; i += 1) await Promise.resolve() }
+  const first = read(w, routes)
+  await turn()
+  mock.timers.tick(5000)
+  assert.equal((await first).uncovered.length, 20)
+  nav.refreshAllRecent()
+  const second = read(w, routes)
+  await turn()
+  while (waiting.length) { waiting.shift()(); await turn() }
+  assert.deepEqual((await second).uncovered, [])
+  assert.equal(started, 9 + 20, 'the 11 reads of the first list that had not started are dropped')
+})
+
+test('X1 the number of requests to the server half has a bound, and an answer is used again for 5 minutes', async t => {
   mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   t.after(() => mock.timers.reset())
   const names = Array.from({ length: 30 }, (_, i) => `agent${i}`)
   const w = world({ all: { local: page('default') }, agents: { local: Object.fromEntries(names.map(n => [n, page(n)])) }, half: { default: [] } })
   const routes = [local('default'), ...names.map(local)]
   const count = async () => { w.desktop.length = 0; w.rest.length = 0; await read(w, routes); return [w.desktop.length, w.rest.length] }
-  assert.deepEqual(await count(), [9, 10], '10 agents: 9 Desktop reads, and 10 of the server half at most')
+  assert.deepEqual(await count(), [30, 10], 'one Desktop read for each agent, and 10 of the server half at most')
   assert.deepEqual(await count(), [0, 1], 'the agent in focus is read each time')
   nav.invalidateRoute(local('agent3')) // a rename, archive or delete there
   assert.deepEqual(await count(), [1, 2])
   nav.refreshAllRecent()
-  assert.deepEqual(await count(), [9, 10])
+  assert.deepEqual(await count(), [30, 10])
   mock.timers.tick(5 * 60 * 1000)
-  assert.deepEqual(await count(), [9, 10])
+  assert.deepEqual(await count(), [30, 10])
   const { uncovered } = await read(w, routes)
   assert.equal(uncovered.length, 30)
   assert.match(describeAllRecentNotes({ uncovered }).join(' '), /agent0, agent1, agent2, agent3, agent4 and 25 more agents/)

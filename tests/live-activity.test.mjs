@@ -120,7 +120,7 @@ test('summarizeLiveActivity counts waiting, working, quiet, in-memory, subagents
     activeAgents: null,
     waiting: 1,
     working: 3, // s-work, s-quiet, s-start
-    quiet: 1,   // only s-quiet: s-wait is waiting, s-start is starting, s-work is < 5m
+    quiet: 0,   // off: `last_active` is not the time of the last output
     inMemory: 5,
     subagents: 2,
     background: 3,
@@ -136,8 +136,8 @@ test('summarizeLiveActivity counts waiting, working, quiet, in-memory, subagents
   assert.equal(snap.byStoredId['s-work'].background, 1)
 
   assert.equal(snap.byStoredId['s-quiet'].working, true)
-  assert.equal(snap.byStoredId['s-quiet'].quiet, true)
-  assert.equal(snap.byStoredId['s-quiet'].quietMinutes, 6)
+  assert.equal(snap.byStoredId['s-quiet'].quiet, false, 'an old last_active is not proof of silence')
+  assert.equal(snap.byStoredId['s-quiet'].quietMinutes, 0)
 
   assert.equal(snap.byStoredId['s-start'].working, true)
   assert.equal(snap.byStoredId['s-start'].quiet, false, 'only working turns count as quiet')
@@ -159,8 +159,8 @@ test('summarizeLiveActivity handles exact 5-minute boundary, ms timestamps, and 
     routes.legacy
   )
   assert.equal(atBoundary.byStoredId['just-under'].quiet, false)
-  assert.equal(atBoundary.byStoredId['at-limit'].quiet, true)
-  assert.equal(atBoundary.byStoredId['at-limit'].quietMinutes, 5)
+  assert.equal(atBoundary.byStoredId['at-limit'].quiet, false)
+  assert.equal(atBoundary.byStoredId['at-limit'].quietMinutes, 0)
 
   const empty = summarizeLiveActivity(null, undefined, nowMs, routes.legacy)
   assert.deepEqual(empty.counts, {
@@ -334,8 +334,8 @@ test('register() subscribes the warmth reader to the usage events through ctx.on
     register: () => {},
     onEvent: (type, listener) => { subscribed.push({ type, listener }); return () => {} }
   })
-  assert.deepEqual(subscribed.map(s => s.type).sort(), ['message.complete', 'message.complete', 'message.start', 'plugin.ha-pad.changed', 'plugin.ha-sidebar-navigator.decisions-changed', 'session.usage'],
-    'the two frames that carry the deadline, the two turn frames that refresh All agents (preview.10), plus Pad’s change event for Decisions (preview.3) and the own engine’s (preview.5)')
+  assert.deepEqual(subscribed.map(s => s.type).sort(), ['gateway.ready', 'message.complete', 'message.complete', 'message.complete', 'message.start', 'message.start', 'plugin.ha-pad.changed', 'plugin.ha-sidebar-navigator.decisions-changed', 'session.info', 'session.usage'],
+    'the two frames that carry the deadline, the two turn frames that refresh All agents (preview.10) and that tell how the last turn ended (3.0.0), plus Pad’s change event for Decisions (preview.3), the own engine’s (preview.5) the session frame that says if YOLO is on, and the frame of a new connection, which ends what was known (3.0.0)')
   assert.deepEqual([...CACHE_WARM_EVENT_TYPES].sort(), ['message.complete', 'session.usage'])
 
   // The registered listener is the one that fills the record.
@@ -396,7 +396,7 @@ test('liveStatusForRow matches only the polled route — never bleeds across age
   assert.equal(liveStatusForRow(null, routes.remoteDefault, 'shared-id'), null)
 })
 
-test('SessionStatusIcons renders needs-you, quiet, subagents with count, and background icons with theme tokens', () => {
+test('SessionStatusIcons renders the background icon with theme tokens and the hot-cache flame; the state itself is the sprite', () => {
   assert.equal(SessionStatusIcons({ liveStatus: null }), null)
   assert.equal(SessionStatusIcons({ liveStatus: { waiting: false, working: true, quiet: false, subagents: 0, background: 0 } }), null)
 
@@ -412,23 +412,17 @@ test('SessionStatusIcons renders needs-you, quiet, subagents with count, and bac
     }
   })
   const badges = collect(combined, n => Boolean(n.props?.['data-status-icon']))
-  assert.deepEqual(badges.map(b => b.props['data-status-icon']), ['needs-you', 'subagents', 'background'])
-
-  // Warning ink uses Desktop's semantic token, never hardcoded hex/rgb
-  assert.match(String(badges[0].props.style?.color || ''), /--ui-status-warning/)
+  assert.deepEqual(badges.map(b => b.props['data-status-icon']), ['background'])
   assert.doesNotMatch(JSON.stringify(combined), /#[0-9a-f]{3,8}|rgb\(/i, 'no hardcoded colour literals')
-  assert.equal(textOf(badges[1]).trim(), '3', 'subagents badge shows the count')
-  assert.match(badges[1].props.title, /Check logs/, 'subagents tooltip includes task goal')
-  assert.equal(textOf(badges[2]).trim(), '2', 'background badge shows the count')
+  assert.equal(textOf(badges[0]).trim(), '2', 'background badge shows the count')
 
-  const quietOnly = SessionStatusIcons({
-    liveStatus: { waiting: false, working: true, quiet: true, quietMinutes: 7, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 4, tasks: [] }
-  })
+  const quietOnly = expand(SessionStatusIcons({
+    liveStatus: { waiting: false, working: true, quiet: true, quietMinutes: 7, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 4, flame: 'ember', tasks: [] }
+  }))
   const quietBadges = collect(quietOnly, n => Boolean(n.props?.['data-status-icon']))
-  assert.deepEqual(quietBadges.map(b => b.props['data-status-icon']), ['quiet', 'hot-cache'])
-  assert.match(quietBadges[0].props.title, /7 min/)
-  assert.match(quietBadges[1].props.title, /4m left/)
-  assert.match(String(quietBadges[1].props.style?.color || ''), /--ui-green/)
+  assert.deepEqual(quietBadges.map(b => b.props['data-status-icon']), ['hot-cache'])
+  assert.match(quietBadges[0].props.title, /4m left/)
+  assert.equal(quietBadges[0].props['data-flame'], 'ember', 'the flame of tests/cache-flame.test.mjs')
 })
 
 test('SessionRow hot-cache icon appears on an idle warm chat without showing the running arc', () => {
@@ -439,13 +433,13 @@ test('SessionRow hot-cache icon appears on an idle warm chat without showing the
     focused: false,
     route: routes.remoteDefault,
     allProjects: [],
-    liveStatus: { waiting: false, working: false, quiet: false, quietMinutes: 0, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 3, tasks: [] }
+    liveStatus: { waiting: false, working: false, quiet: false, quietMinutes: 0, subagents: 0, background: 0, hotCache: true, hotCacheMinutes: 3, flame: 'ember', tasks: [] }
   }))
   assert.equal(collect(tree, n => String(n.props?.className || '').includes('arc-row')).length, 0, 'warm idle chat does not spin the running arc')
   assert.deepEqual(collect(tree, n => Boolean(n.props?.['data-status-icon'])).map(n => n.props['data-status-icon']), ['hot-cache'])
 })
 
-test('SessionRow renders title-suffix icons, drives unfocused running arc, and keeps hook order stable', () => {
+test('SessionRow renders one sprite for the state, the arc only for background work, and keeps hook order stable', () => {
   host.state.connectionId.set(WINDOW_CONN)
   const session = { id: 's-1', title: 'Deploy pipeline', message_count: 4 }
   const states = [
@@ -469,21 +463,27 @@ test('SessionRow renders title-suffix icons, drives unfocused running arc, and k
     const expanded = expand(tree)
     const hasArc = collect(expanded, n => String(n.props?.className || '').includes('arc-row')).length > 0
     const iconKinds = collect(expanded, n => Boolean(n.props?.['data-status-icon'])).map(n => n.props['data-status-icon'])
+    const sprite = collect(expanded, n => Boolean(n.props?.['data-sprite'])).map(n => n.props['data-sprite']).join()
 
     if (!liveStatus) {
       assert.equal(hasArc, false)
+      assert.equal(sprite, '')
       assert.deepEqual(iconKinds, [])
     } else if (liveStatus.waiting) {
       assert.equal(hasArc, false, 'waiting drops the arc so needs-you stands out cleanly')
-      assert.deepEqual(iconKinds, ['needs-you'])
+      assert.equal(sprite, 'asking')
+      assert.deepEqual(iconKinds, [])
     } else if (liveStatus.quiet) {
-      assert.equal(hasArc, true, 'quiet working turn still shows the running arc')
-      assert.deepEqual(iconKinds, ['quiet', 'subagents', 'background'])
+      assert.equal(hasArc, false, 'the sprite is the one mark')
+      assert.equal(sprite, 'crew')
+      assert.deepEqual(iconKinds, ['background'])
     } else if (liveStatus.working) {
-      assert.equal(hasArc, true, 'unfocused working row gets the live arc from session.active_list')
+      assert.equal(hasArc, false, 'the sprite is the one mark')
+      assert.equal(sprite, 'working', 'unfocused working row gets its state from session.active_list')
       assert.deepEqual(iconKinds, [])
     } else if (liveStatus.background > 0) {
       assert.equal(hasArc, true, 'background process keeps the running arc')
+      assert.equal(sprite, '')
       assert.deepEqual(iconKinds, ['background'])
     }
   }
@@ -511,15 +511,15 @@ test('LiveActivityBar renders active counts, idle state, scope label, and theme 
   )
 
   const parts = formatLiveActivityParts(activeSnap)
-  assert.deepEqual(parts.map(p => p.id), ['waiting', 'agents', 'working', 'quiet', 'subagents', 'background', 'hot-cache', 'in-memory'])
+  assert.deepEqual(parts.map(p => p.id), ['waiting', 'agents', 'working', 'subagents', 'background', 'hot-cache', 'in-memory'])
   assert.equal(parts[0].text, '1 needs you')
   assert.equal(parts[1].text, '2 agents')
   assert.equal(parts[2].text, '2 running')
-  assert.equal(parts[3].text, '1 quiet')
-  assert.equal(parts[4].text, '2 subagents')
-  assert.equal(parts[5].text, '1 bg')
-  assert.equal(parts[6].text, '2 hot')
-  assert.equal(parts[7].text, '3 live')
+  assert.equal(parts.some(p => p.id === 'quiet'), false)
+  assert.equal(parts[3].text, '2 subagents')
+  assert.equal(parts[4].text, '1 bg')
+  assert.equal(parts[5].text, '2 hot')
+  assert.equal(parts[6].text, '3 live')
 
   const bar = LiveActivityBar({ liveActivity: activeSnap, showScope: true })
   const txt = textOf(bar)
@@ -527,7 +527,7 @@ test('LiveActivityBar renders active counts, idle state, scope label, and theme 
   assert.match(txt, /1 needs you/)
   assert.match(txt, /2 agents/)
   assert.match(txt, /2 running/)
-  assert.match(txt, /1 quiet/)
+  assert.doesNotMatch(txt, /quiet/)
   assert.match(txt, /2 subagents/)
   assert.match(txt, /1 bg/)
   assert.match(txt, /2 hot/)
@@ -600,7 +600,7 @@ test('AllRecentBrowser, SessionBrowser, ProjectCard and NavigatorShell wire live
 
   // NavigatorShell mounts LiveActivityBar when live-activity query has data
   setQueryMock(opts => opts.queryKey.includes('live-activity')
-    ? { status: 'success', data: snap }
+    ? { status: 'success', data: { ...snap, fetchedAt: Date.now() } }
     : { status: 'pending', data: null }
   )
   host.state.connectionId.set('') // legacy active route

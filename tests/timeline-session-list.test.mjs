@@ -56,6 +56,7 @@ test('canonical wire: a conversation that appears on two pages is listed once', 
   useBackend({
     calls,
     handler: (method, params) => {
+      if (params.scope === 'live') return { sessions: [], scope: 'live' }
       calls.push(params)
       // Each page is built on its own, so a lineage can come back on the next page too.
       return params.cursor
@@ -155,7 +156,7 @@ test('a refusal on a later page is shown and does not make the next refresh drop
   const seen = []
   useBackend({
     handler: (method, params) => {
-      seen.push(params)
+      if (params.scope !== 'live') seen.push(params)
       if (params.cursor) throw new Error('invalid_params')
       return original(method, params)
     }
@@ -222,7 +223,8 @@ test('a cursor that never ends cannot loop forever', async () => {
   resetRouteMocks()
   resetSessionListWire()
   let calls = 0
-  setRouteMockHandler(() => {
+  setRouteMockHandler((method, params) => {
+    if (params.scope === 'live') return { sessions: [], scope: 'live' }
     calls += 1
     if (calls > 50) throw new Error('runaway cursor loop')
     return { sessions: [], scope: 'stored', next_cursor: 'again' }

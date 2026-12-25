@@ -108,6 +108,20 @@ def test_linked_note_not_seen_by_a_fork(client, chats, s, plugin_mod, store_mod,
     assert NOTE not in block(plugin_mod, "forkF")  # its parent did not end by compression
 
 
+def test_linked_note_not_seen_by_a_branch_that_is_older_than_the_compaction(client, home, s, plugin_mod, store_mod):
+    """The branch and the continuation have the same parent row. Hermes marks the branch, and only the branch."""
+    make_state_db(home, CHATS)
+    db = sqlite3.connect(home / "state.db")
+    db.execute("ALTER TABLE sessions ADD COLUMN model_config TEXT")
+    db.execute("INSERT INTO sessions VALUES ('branch', 'chatA', NULL, '{\"_branched_from\": \"chatA\"}')")
+    db.commit()
+    db.close()
+    assert post(client, session="chatA").status_code == 200
+    share(store_mod, home)
+    assert NOTE in block(plugin_mod, "chatA2")
+    assert NOTE not in block(plugin_mod, "branch")
+
+
 @pytest.mark.parametrize("body", [{}, {"session": None}])
 def test_note_without_chat_is_private(client, chats, s, plugin_mod, store_mod, home, body):
     r = post(client, **body)

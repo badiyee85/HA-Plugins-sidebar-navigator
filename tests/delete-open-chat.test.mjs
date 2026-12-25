@@ -35,7 +35,7 @@ test('M3 row Delete closes an idle open chat and deletes it', async () => {
   const gw = fakeGateway({ live: { c1: 'idle' } })
   await deleteFromRow('c1')
   assert.deepEqual(gw.deleted, ['c1'])
-  assert.deepEqual(methods(gw), ['session.active_list', 'session.close', 'session.delete'])
+  assert.deepEqual(methods(gw), ['session.active_list', 'session.archive', 'config.get', 'session.status', 'session.close', 'session.delete'], 'three reads tell if the open chat is of this profile')
   assert.equal(host.lastNotification.message, 'Session deleted')
 })
 

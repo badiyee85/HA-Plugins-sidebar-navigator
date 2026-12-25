@@ -254,7 +254,7 @@ test('B5: in All agents, + and the background "New session (choose location)…"
   }
 })
 
-test('B7: a chat with a question that waits on the user has its ❓ in the Timeline and in a project card', () => {
+test('B7: a chat with a question that waits on the user has its mark in the Timeline and in a project card', () => {
   const asked = { 'a-1': 2 }
   const sessions = [{ id: 'a-1', title: 'Asked', message_count: 2 }, { id: 'a-2', title: 'Quiet', message_count: 2 }]
   const decisions = { api_version: 1, source: 'pad', open: [{ id: 'q1', session: 'a-1' }, { id: 'q2', session: 'a-1' }], trail: [], sessions: asked }
@@ -279,9 +279,9 @@ test('B7: a chat with a question that waits on the user has its ❓ in the Timel
     const card = walk(nav.ProjectBrowser(browser.props)).find(n => n.type === nav.ProjectCard)
     const cardRows = walk(nav.ProjectCard(card.props)).filter(n => n.type === nav.SessionRow)
     assert.equal(cardRows.find(r => r.props.session.id === 'a-1').props.asked, 2)
-    // The badge itself: SessionRow draws ❓2 for that count.
+    // The mark itself: SessionRow draws the asking sprite with that count.
     const row = walk(nav.SessionRow(cardRows.find(r => r.props.session.id === 'a-1').props))
-    assert.ok(row.some(n => n.props?.children === '❓2'))
+    assert.ok(row.some(n => n.props?.state === 'asking' && n.props.count === 2))
   } finally {
     nav.browseStateAtom.set({ manual: false, selected: null, unavailable: null })
     nav.viewAtom.set('all')

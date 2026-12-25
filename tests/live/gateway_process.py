@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SOURCE = Path(os.environ.get("HERMES_AGENT_DIR", Path.home() / ".hermes" / "hermes-agent"))
+
+
+class ModelRefuses(Exception):
+    """The stand-in model answers this request with an error."""
+
+
+def scripted(messages):
+    """For the tests of how a turn ends: the last message of the user "fail now" is refused, and "take your time"
+    needs 15 seconds. Any other text: None."""
+    text = next((str(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    if "fail now" in text:
+        raise ModelRefuses
+    if "take your time" in text:
+        time.sleep(15)
+        return "Slow, but fine."
+    return None
 
 
 class Model(BaseHTTPRequestHandler):
@@ -31,7 +48,11 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        step = self.server.answer(body.get("messages") or [], bool(body.get("tools")))
+        try:
+            step = self.server.answer(body.get("messages") or [], bool(body.get("tools")))
+        except ModelRefuses:
+            self._send("application/json", json.dumps({"error": {"message": "Dummy refusal", "type": "invalid_request_error"}}), 400)
+            return
         call = not isinstance(step, str)
         message = {"role": "assistant", "content": None if call else step}
         if call:
@@ -48,10 +69,10 @@ class Model(BaseHTTPRequestHandler):
             self._send("application/json", json.dumps({**base, "object": "chat.completion", "usage": usage,
                                                        "choices": [{"index": 0, "message": message, "finish_reason": finish}]}))
 
-    def _send(self, kind, text):
+    def _send(self, kind, text, status=200):
         data = text.encode()
         try:
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -75,16 +96,54 @@ def control(home, verb, params=None):
     return reply["result"]
 
 
+def seed(home, sessions):
+    """Old chats, written to state.db as an older Hermes left them. Each: {id, at (seconds before now), source?, messages?,
+    title?, cwd?, archived?, parent?, compressed?}."""
+    from hermes_state import SessionDB
+    db, now = SessionDB(db_path=home / "state.db"), time.time()
+    for s in sessions:
+        extra = {key: s[key] for key in ("cwd",) if s.get(key)}
+        if s.get("parent"):
+            extra["parent_session_id"] = s["parent"]
+        db.create_session(s["id"], s.get("source", "cli"), model="stand-in", **extra)
+        for i in range(s.get("messages", 2)):
+            db.append_message(s["id"], "user" if i % 2 == 0 else "assistant", f"message {i} of {s['id']}")
+        if s.get("title"):
+            db.set_session_title(s["id"], s["title"])
+    db.close()
+    with sqlite3.connect(home / "state.db", timeout=20) as conn:
+        for s in sessions:
+            at = now - s["at"]
+            conn.execute("UPDATE sessions SET started_at=?, last_activity_at=?, archived=? WHERE id=?",
+                         (at, at, int(bool(s.get("archived"))), s["id"]))
+            conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (at, s["id"]))
+            if s.get("compressed"):
+                conn.execute("UPDATE sessions SET end_reason='compression', ended_at=? WHERE id=?", (at, s["id"]))
+    conn.close()
+    return {"seeded": len(sessions)}
+
+
+class Refused(RuntimeError):
+    """The gateway answered a request with an error; ``error`` is that answer."""
+
+    def __init__(self, method, error):
+        super().__init__(f"{method}: {error}")
+        self.error = error
+
+
 class Client:
     """One connection of a client, as Desktop, the TUI or the command line opens it."""
 
     def __init__(self, ws):
         self.ws, self._next, self._waiting = ws, 0, {}
+        self.frames = []  # what this client heard: the start and the end of each turn, and session.info
         self._reader = asyncio.create_task(self._read())
 
     async def _read(self):
         async for raw in self.ws:
             frame = json.loads(raw)
+            if frame.get("method") == "event" and frame["params"].get("type") in ("message.start", "message.complete", "session.info"):
+                self.frames.append(frame["params"])
             waiter = self._waiting.pop(frame.get("id"), None)
             if waiter and not waiter.done():
                 waiter.set_result(frame)
@@ -95,13 +154,27 @@ class Client:
         await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": self._next, "method": method, "params": params}))
         reply = await asyncio.wait_for(waiter, 60)
         if "error" in reply:
-            raise RuntimeError(f"{method}: {reply['error']}")
+            raise Refused(method, reply["error"])
         return reply["result"]
 
 
 class Gateway:
-    def __init__(self, home, identity):
-        self.home, self.identity = home, identity
+    def __init__(self, home, start):
+        self.home, self._start = home, start
+        self.process, self.identity = start()
+
+    def stop(self):
+        self.process.terminate()
+        try:
+            return self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            return self.process.wait(timeout=10)
+
+    def restart(self):
+        """The same home, a new process, as after an update. Every client must connect again."""
+        self.stop()
+        self.process, self.identity = self._start()
 
     async def connect(self, label=None):
         from websockets.asyncio.client import connect
@@ -141,10 +214,13 @@ def gateway(answer, config, plugins, prepare=lambda home: None):
     env.update(HOME=str(user), HERMES_HOME=str(home), PYTHONPATH=str(SOURCE), OPENAI_API_KEY="dummy", OPENAI_BASE_URL=url,
                HERMES_DISABLE_LAZY_INSTALLS="1", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
     log = work / "gateway.log"
-    with log.open("w") as out:
-        process = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=SOURCE, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=out, stderr=subprocess.STDOUT)
-    try:
+    processes = []
+
+    def start():
+        with log.open("w") as out:
+            process = subprocess.Popen([sys.executable, "-m", "gateway.run"], cwd=SOURCE, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=subprocess.STDOUT)
+        processes.append(process)
         identity, end = {}, time.monotonic() + 120
         while identity.get("state") != "ready":
             if process.poll() is not None or time.monotonic() > end:
@@ -154,13 +230,17 @@ def gateway(answer, config, plugins, prepare=lambda home: None):
                 identity = control(home, "identify")
             except (OSError, ValueError, RuntimeError):
                 pass
-        yield Gateway(home, identity)
+        return process, identity
+
+    try:
+        yield Gateway(home, start)
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=10)
+        for process in processes:
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
         model.shutdown()
         shutil.rmtree(work, ignore_errors=True)

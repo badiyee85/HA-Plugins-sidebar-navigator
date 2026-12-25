@@ -67,12 +67,13 @@ export function liveBackendAvailable() {
 // `tmpRoot` picks the directory the throwaway HERMES_HOME is created in. Hermes
 // finds named profiles under `<hermes root>/profiles`, and a home below `~/.hermes`
 // (which is where TMPDIR points on a Hermes host) resolves to the REAL root, so a
-// test that seeds a named profile passes a root outside it.
-export async function startGateway({ tmpRoot } = {}) {
+// test that seeds a named profile passes a root outside it, or `ownRoot`: then the gateway gets the throwaway
+// folder as HOME too, so that folder is its Hermes root. `env`: more variables for the gateway.
+export async function startGateway({ tmpRoot, script = 'gateway_bridge.py', args = [], callMs = 30000, stopMs = 0, env = {}, ownRoot = false } = {}) {
   if (!liveBackendAvailable()) return null
   const home = mkdtempSync(path.join(tmpRoot || process.env.TMPDIR || tmpdir(), 'ha-nav-live-'))
-  const child = spawn(getPython(), [path.join(HERE, 'gateway_bridge.py')], {
-    env: { ...process.env, HERMES_HOME: home, HERMES_AGENT_DIR: AGENT_DIR, HERMES_DISABLE_LAZY_INSTALLS: '1', PYTHONUNBUFFERED: '1' },
+  const child = spawn(getPython(), [path.join(HERE, script), ...args], {
+    env: { ...process.env, HERMES_HOME: home, HERMES_AGENT_DIR: AGENT_DIR, HERMES_DISABLE_LAZY_INSTALLS: '1', PYTHONUNBUFFERED: '1', ...(ownRoot ? { HOME: home } : {}), ...env },
     stdio: ['pipe', 'pipe', 'pipe']
   })
   let stderr = ''
@@ -90,7 +91,7 @@ export async function startGateway({ tmpRoot } = {}) {
     pending.clear()
   })
 
-  const raw = (method, params = {}, timeoutMs = 30000) => new Promise(resolve => {
+  const raw = (method, params = {}, timeoutMs = callMs) => new Promise(resolve => {
     const id = ++nextId
     const timer = setTimeout(() => {
       pending.delete(id)
@@ -106,16 +107,23 @@ export async function startGateway({ tmpRoot } = {}) {
     // Behaves like the Desktop's host.request: resolves the result, rejects with the backend's message.
     async call(method, params = {}) {
       const response = await raw(method, params)
-      if (response?.error) throw new Error(response.error.message || `RPC ${method} failed`)
+      if (response?.error) throw Object.assign(new Error(response.error.message || `RPC ${method} failed`), { data: response.error.data })
       return response?.result
     },
     seed: spec => raw('__seed__', spec),
     // How many times Hermes refreshed the Nous account usage (one portal request each) since start.
     portalCalls: async () => (await raw('__portal_calls__', {}))?.result?.count,
     async stop() {
+      const ended = new Promise(resolve => (child.exitCode === null ? child.on('exit', resolve) : resolve()))
       child.stdin.end()
+      if (stopMs) await Promise.race([ended, new Promise(resolve => setTimeout(resolve, stopMs).unref())])
       child.kill()
       rmSync(home, { recursive: true, force: true })
     }
   }
 }
+
+// A REAL shared (canonical) gateway process with a stand-in model (tests/live/canonical_bridge.py). The bridge
+// stops that process itself when its input ends, so it gets time for that.
+export const startCanonicalGateway = ({ serverHalf = true } = {}) =>
+  startGateway({ script: 'canonical_bridge.py', args: serverHalf ? [] : ['--no-server-half'], callMs: 150000, stopMs: 45000 })

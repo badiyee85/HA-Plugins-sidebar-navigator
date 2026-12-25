@@ -55,7 +55,8 @@ function statusMark(tree) {
   return indicator.type(indicator.props)
 }
 
-const hasArc = tree => Boolean(find(tree, node => String(node.props?.className || '').includes('arc-row')))
+// The mark of a chat that works: the running sprite (until 3.0.0-dev the moving border).
+const showsWork = tree => Boolean(find(tree, node => node.props?.state === 'working'))
 
 // A Desktop window that is connected to a remote Hermes.
 function onRemoteWindow() {
@@ -128,18 +129,18 @@ test('the window connection is also read from host.activeConnectionId when Deskt
   }
 })
 
-test('the focused chat shows the activity arc on a remote window machine', () => {
+test('the focused chat shows its activity on a remote window machine', () => {
   onRemoteWindow()
   host.state.focusedSessionOwner.set({ connectionId: WINDOW_CONNECTION, profile: 'default' })
   focusAtom.set(session.id)
 
   host.state.busy.set(true)
-  assert.equal(hasArc(row(routes.remoteWindow, { focused: true })), true, 'focused and in a turn')
+  assert.equal(showsWork(row(routes.remoteWindow, { focused: true })), true, 'focused and in a turn')
 
   host.state.busy.set(false)
-  assert.equal(hasArc(row(routes.remoteWindow, { focused: true })), false, 'focused and idle')
+  assert.equal(showsWork(row(routes.remoteWindow, { focused: true })), false, 'focused and idle')
 
   host.state.busy.set(true)
   focusAtom.set('another-chat')
-  assert.equal(hasArc(row(routes.remoteWindow, { focused: false })), false, 'the turn belongs to another chat')
+  assert.equal(showsWork(row(routes.remoteWindow, { focused: false })), false, 'the turn belongs to another chat')
 })

@@ -11,6 +11,17 @@ Special methods (not part of Hermes): `__seed__` {sessions: [{id, title?, cwd?, 
 `__portal_calls__` {} -> {count}: Nous account refreshes since the bridge started,
 `__running__` {session_id, running}: sets the gateway's own turn flag on a live runtime (no model runs),
 `__lists__` {} -> {recent, archived}: ids in Desktop's two lists, read from the store the way they are,
+`__seed_old__` {sessions}: see `gateway_process.seed`,
+`__server_half__` {limit} -> the answer of Navigator's own route `GET /sessions/recent`,
+`__yolo__` {ids} -> {live, stored, process, mode}: the approval bypass as Hermes itself holds it,
+`__guard__` {session_id} -> {approved, asked}: Hermes' own command guard on a dangerous dummy command (nothing runs),
+`__agent__` {session_id}: gives a live runtime a stand-in agent, so that the gateway sends its `session.info`,
+`__events__` {} -> the `session.info` events sent since the last call, as Desktop gets them,
+`__second__` {name, ids}: a second profile with dummy chats (only when the home is its own Hermes root),
+`__stored__` {name, id} -> {there, yolo, title, cwd, archived}: a stored chat of the profile `default` or that one,
+`__grant__` {id, make?} -> {there}: gives that chat id a dummy "allow for this session", or tells if it is there,
+`__guard_in__` {name, session_id}: `__guard__` with the settings of that profile,
+`__mode__` {mode}: writes `approvals.mode` through the gateway's own `config.set`,
 `__row__` {session_id} -> {ended_at, end_reason, archived, hidden, pinned}: one stored chat, read the same way.
 """
 
@@ -84,7 +95,130 @@ def stored_row(spec):
     return {"ended_at": row.get("ended_at"), "end_reason": row.get("end_reason"), **flags}
 
 
-SPECIAL = {"__running__": set_running, "__lists__": lists, "__row__": stored_row}
+def seed_old(spec):
+    from pathlib import Path
+
+    import gateway_process
+    return gateway_process.seed(Path(home), spec["sessions"])
+
+
+def server_half(spec):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "desktop-plugin" / "dashboard" / "plugin_api.py"
+    module = importlib.util.spec_from_file_location("navigator_api", path)
+    api = importlib.util.module_from_spec(module)
+    module.loader.exec_module(api)
+    return api.recent_sessions(limit=spec["limit"])
+
+
+def yolo(spec):
+    from approval import gate
+    from persistence.conversation.sessions import session_yolo_enabled
+
+    db = SessionDB()
+    return {"live": [i for i in spec["ids"] if gate.is_session_yolo_enabled(i)],
+            "stored": [i for i in spec["ids"] if session_yolo_enabled((db.get_session(i) or {}).get("model_config"))],
+            "process": bool(gate._YOLO_MODE_FROZEN) or bool(os.environ.get("HERMES_YOLO_MODE")),
+            "mode": server._load_approval_mode()}
+
+
+def grant(spec):
+    from approval import gate
+
+    if spec.get("make"):
+        gate.approve_session(spec["id"], "navigator-dummy-pattern")
+    return {"there": gate.is_approved(spec["id"], "navigator-dummy-pattern")}
+
+
+def guard(spec):
+    from approval import context, gate
+
+    asked = []
+
+    def deny(*args, **_kwargs):
+        asked.append(str(args[0]) if args else "")
+        return "deny"
+
+    token = context.set_current_session_key(spec["session_id"])
+    os.environ["HERMES_INTERACTIVE"] = "1"
+    try:
+        verdict = gate.check_all_command_guards("rm -rf ./navigator-dummy", "local", approval_callback=deny)
+    finally:
+        os.environ.pop("HERMES_INTERACTIVE", None)
+        context.reset_current_session_key(token)
+    return {"approved": bool(verdict.get("approved")), "asked": len(asked)}
+
+
+EVENTS = []
+_real_emit = server._emit
+
+
+def _recording_emit(event, sid, payload=None):
+    if event == "session.info":
+        EVENTS.append({"type": event, "session_id": sid, "payload": payload})
+    return _real_emit(event, sid, payload)
+
+
+setattr(server, "_emit", _recording_emit)
+
+
+def give_agent(spec):
+    from types import SimpleNamespace
+
+    session = server._sessions[spec["session_id"]]
+    session["agent"] = SimpleNamespace(session_id=session["session_key"], model="test-model", provider="", tools=[])
+    return {}
+
+
+def events(_spec):
+    found, EVENTS[:] = list(EVENTS), []
+    return found
+
+
+def set_mode(spec):
+    return server.handle_request({"jsonrpc": "2.0", "id": "mode", "method": "config.set",
+                                  "params": {"key": "approvals.mode", "value": spec["mode"]}})
+
+
+def profile_home(name):
+    from pathlib import Path
+
+    from hermes_constants import get_default_hermes_root
+
+    base = get_default_hermes_root()
+    if Path(base).resolve() != Path(home).resolve():
+        raise RuntimeError("the throwaway home is not its own Hermes root")
+    return base if name == "default" else base / "profiles" / name
+
+
+def second(spec):
+    folder = profile_home(spec["name"])
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "config.yaml").write_text("approvals:\n  mode: manual\n")
+    db = SessionDB(db_path=folder / "state.db")
+    for sid in spec["ids"]:
+        db.create_session(sid, "desktop", model="test-model")
+        db.append_message(sid, "user", "dummy")
+        db.append_message(sid, "assistant", "dummy")
+    return {}
+
+
+def stored(spec):
+    from persistence.conversation.sessions import session_yolo_enabled
+
+    row = SessionDB(db_path=profile_home(spec["name"]) / "state.db").get_session(spec["id"]) or {}
+    return {"there": bool(row), "yolo": session_yolo_enabled(row.get("model_config")), "title": row.get("title"),
+            "cwd": row.get("cwd"), "archived": bool(row.get("archived"))}
+
+
+def guard_in(spec):
+    with server._session_profile_runtime_scope({"profile_home": str(profile_home(spec["name"]))}):
+        return guard(spec)
+
+
+SPECIAL = {"__grant__": grant, "__second__": second, "__stored__": stored, "__guard_in__": guard_in, "__yolo__": yolo, "__guard__": guard, "__agent__": give_agent, "__events__": events, "__mode__": set_mode, "__running__": set_running, "__lists__": lists, "__row__": stored_row, "__seed_old__": seed_old, "__server_half__": server_half}
 
 
 def flags(session_id):
@@ -93,7 +227,7 @@ def flags(session_id):
     return {"archived": bool(row.get("archived")), "hidden": bool(row.get("hidden"))}
 
 
-def recent_rows():
+def recent_rows(order):
     """Rows from the REAL recent-list handler (`archived=exclude`), limited to the throwaway home."""
     from pathlib import Path
     from types import SimpleNamespace
@@ -103,7 +237,7 @@ def recent_rows():
     web._profile_targets = lambda label: [("default", Path(home))]
     response = web.get_profiles_sessions(
         SimpleNamespace(headers={}, query_params={}, scope={}), limit=500, offset=0, min_messages=0, archived="exclude",
-        order="recent", profile="all", source=None, sources=None, exclude_sources=None, full=False,
+        order=order, profile="all", source=None, sources=None, exclude_sources=None, full=False,
         search=None, active_before=None, max_messages=None, exclude_pinned=False)
     payload = json.loads(response.body) if hasattr(response, "body") else response
     return payload["sessions"]
@@ -128,7 +262,7 @@ def main():
                 row = SessionDB().get_session(req["params"]["id"]) or {}
                 response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"at": row.get("ended_at"), "reason": row.get("end_reason")}}
             elif req["method"] == "__recent__":
-                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"rows": recent_rows()}}
+                response = {"jsonrpc": "2.0", "id": str(req["id"]), "result": {"rows": recent_rows(req.get("params", {}).get("order", "recent"))}}
             elif req["method"] == "__set_running__":
                 # Mark a live runtime as mid-turn, as the gateway does while a turn runs, so
                 # `session.active_list` reports it `working` (no model call is made).

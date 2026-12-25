@@ -338,7 +338,7 @@ test('bulk actions skip chats that the route’s roster reports running, also on
         { id: 'rt-c', session_key: 'idle-c', status: 'idle' }
       ] }
     }
-    return {}
+    return method === 'session.resume' ? { session_id: 'rt-c' } : {}
   })
   const outcome = await bulkMutate('delete', ['busy-a', 'busy-b', 'idle-c', 'stored-d'], remote)
   assert.deepEqual(outcome.skipped, ['busy-a', 'busy-b'], 'working and waiting are turns in flight')

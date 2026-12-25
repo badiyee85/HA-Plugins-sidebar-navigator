@@ -21,11 +21,12 @@ function render({ focused, focusedBusy, busyBySession = {} }) {
   return { hooks, tree, missingStores: storeReadsWithoutStore() }
 }
 
-function hasBusyArc(node) {
+function showsBusy(node) {
   if (!node || typeof node !== 'object') return false
-  if (Array.isArray(node)) return node.some(hasBusyArc)
-  if (String(node.props?.className || '').includes('arc-row')) return true
-  return hasBusyArc(node.props?.children)
+  if (Array.isArray(node)) return node.some(showsBusy)
+  // The running sprite (until 3.0.0-dev the moving border).
+  if (node.props?.state === 'working') return true
+  return showsBusy(node.props?.children)
 }
 
 test('SessionRow calls the same hooks whether or not its session is the focused one', () => {
@@ -42,10 +43,10 @@ test('SessionRow calls the same hooks whether or not its session is the focused 
 })
 
 test('SessionRow still shows activity for the focused session and for a per-session busy flag', () => {
-  assert.equal(hasBusyArc(render({ focused: true, focusedBusy: true }).tree), true, 'focused session that is busy')
-  assert.equal(hasBusyArc(render({ focused: true, focusedBusy: false }).tree), false, 'focused session that is idle')
-  assert.equal(hasBusyArc(render({ focused: false, focusedBusy: true }).tree), false, 'busy focus belongs to another session')
-  assert.equal(hasBusyArc(render({ focused: false, focusedBusy: false, busyBySession: { [session.id]: true } }).tree), true, 'per-session flag')
+  assert.equal(showsBusy(render({ focused: true, focusedBusy: true }).tree), true, 'focused session that is busy')
+  assert.equal(showsBusy(render({ focused: true, focusedBusy: false }).tree), false, 'focused session that is idle')
+  assert.equal(showsBusy(render({ focused: false, focusedBusy: true }).tree), false, 'busy focus belongs to another session')
+  assert.equal(showsBusy(render({ focused: false, focusedBusy: false, busyBySession: { [session.id]: true } }).tree), true, 'per-session flag')
 })
 
 test('SessionRow keeps its hook order on a Desktop that has no focused busy flag', () => {
@@ -55,7 +56,7 @@ test('SessionRow keeps its hook order on a Desktop that has no focused busy flag
     const idle = render({ focused: false, focusedBusy: false })
     const focused = render({ focused: true, focusedBusy: false })
     assert.deepEqual(focused.hooks, idle.hooks)
-    assert.equal(hasBusyArc(focused.tree), false)
+    assert.equal(showsBusy(focused.tree), false)
     // The real useValue throws on a missing store, so the row needs its own stand-in atom.
     assert.equal(idle.missingStores + focused.missingStores, 0, 'every hook read got a store')
   } finally {

@@ -53,6 +53,10 @@ export function fakeGateway({ live = {}, refuse = {}, during = {} } = {}) {
     if (method === 'session.active_list') return { sessions: [...runtimes.values()].map(row => ({ ...row })) }
     if (method === 'session.resume') return { session_id: state.resume(params.session_id).id }
     if (method === 'session.close') return { closed: runtimes.delete(params.session_id) }
+    // Whose chat is open? As Hermes since 0.21.6 answers; this gateway has one profile.
+    if (method === 'session.archive' && !params.session_id) throw new Error('session_id required')
+    if (method === 'config.get' && params.key === 'profile') return { home: '/dummy', display: '~/.hermes' }
+    if (method === 'session.status') return { output: `Hermes TUI Status\n\nSession ID: ${runtimes.get(params.session_id)?.session_key}\nPath: ~/.hermes\nTitle: Path: /x` }
     if (method === 'session.archive') state.archived.push(runtimes.get(params.session_id)?.session_key ?? params.session_id)
     if (method === 'session.set_hidden') state.hidden.push(params.session_id)
     if (method === 'session.delete') {

@@ -1,8 +1,8 @@
-# Features of the one Navigator (3.0.0)
+# Features of the one Navigator (3.1.0)
 
 Each row is a feature or a repair that a user can see, with one test that proves it in the merged tree.
 Origin: `public` = the 0.x line up to 0.12.2. `preview` = the 2.0.0 preview line up to preview.12, which was not published.
-`both` = both lines had it, and the stronger behaviour stays. `3.0.0` = new in the merge.
+`both` = both lines had it, and the stronger behaviour stays. `3.0.0` = new in the merge. `3.1.0` = new in 3.1.0.
 Test files are under `tests/`. `tests/features-doc.test.mjs` fails when a row names a test that does not exist.
 
 ## Browse
@@ -43,14 +43,14 @@ Test files are under `tests/`. `tests/features-doc.test.mjs` fails when a row na
 | 27 | Tag filter bar | public | `session-tags.test.mjs` | getAllRouteTags aggregates unique sorted tags |
 | 28 | Saved views: name a filter, apply it, save it again, delete it | public | `saved-views.test.mjs` | SavedViewsBar chips apply their view, mark the active one, and delete on × |
 | 29 | Pinned filter in All agents, remembered | preview | `pinned-filter.test.mjs` | AllRecentBrowser with pinnedOnly filters to pinned chats across all agents |
-| 30 | Asked me filter: only chats with an open question | preview | `decisions.test.mjs` | Asked me keeps only chats with a waiting question; a row shows its ❓ count |
+| 30 | Asked me filter: only chats with an open question | preview | `decisions.test.mjs` | Asked me keeps only chats with a waiting question; a row shows the asking sprite with the count |
 
 ## See
 
 | No. | Feature or repair | Origin | Test file | Test |
 |---|---|---|---|---|
-| 31 | Live activity bar: needs you, agents, running, quiet, subagents, bg, hot, live | public | `live-activity.test.mjs` | LiveActivityBar renders active counts, idle state, scope label, and theme tokens |
-| 32 | Status icons on rows: needs you, quiet, subagents, background | public | `live-activity.test.mjs` | SessionStatusIcons renders needs-you, quiet, subagents with count, and background icons with theme tokens |
+| 31 | Live activity bar: needs you, agents, running (the quiet count is off since 3.1.0), subagents, bg, hot, live | public | `live-activity.test.mjs` | LiveActivityBar renders active counts, idle state, scope label, and theme tokens |
+| 32 | Icons on rows: background processes and hot cache (the state itself is the sprite, row 120) | public | `live-activity.test.mjs` | SessionStatusIcons renders the background icon with theme tokens and the hot-cache flame; the state itself is the sprite |
 | 33 | Hot prompt cache: a flag from the usage events | public | `live-backend.test.mjs` | the plugin reads the warmth that the real gateway producers send |
 | 34 | The live poll makes no account request | public | `live-backend.test.mjs` | the live activity poll makes no Nous account request, however many sessions are live |
 | 35 | Desktop's own status dot, also on a remote Hermes | public | `session-status-live.test.mjs` | a chat on the remote machine the window is connected to shows the official status dot |
@@ -59,7 +59,7 @@ Test files are under `tests/`. `tests/features-doc.test.mjs` fails when a row na
 | 38 | Profile badge on rows | public | `profile-glyph.test.mjs` | ProfileGlyph renders initial uppercase letter with role and labels |
 | 39 | Unread chats have a bold title | preview | `restore-bugs.test.mjs` | B3: Mark as unread draws a mark on the row, and Mark as read takes it away |
 | 40 | Coloured chats have a colour bar on every agent of the machine | preview | `restore-bugs.test.mjs` | B4: an Appearance colour is drawn on a row of the window’s machine, on any agent |
-| 41 | Question badge on rows in every view | preview | `restore-bugs.test.mjs` | B7: a chat with a question that waits on the user has its ❓ in the Timeline and in a project card |
+| 41 | Question badge on rows in every view | preview | `restore-bugs.test.mjs` | B7: a chat with a question that waits on the user has its mark in the Timeline and in a project card |
 
 ## Act on one chat
 
@@ -169,6 +169,22 @@ Test files are under `tests/`. `tests/features-doc.test.mjs` fails when a row na
 | 113 | The same in real agent turns, with the real secret check | 3.0.0 | `live-backend.test.mjs` | ask, reply, settle in real agent turns: the trail shows the stored words of the user (real agent, stand-in model) |
 | 114 | Words are kept only of a message that Desktop sent; the TUI and the command line give the fact only | 3.0.0 | `python/test_trail_answers.py` | test_without_a_known_signal_only_the_reply_is_noted |
 | 115 | The same with a real gateway process and real clients | 3.0.0 | `live-backend.test.mjs` | the trail keeps words only of a turn that Desktop sent (real gateway process, real clients) |
+| 116 | Timeline: the open chats of a shared gateway show, once each | 3.1.0 | `live-backend.test.mjs` | an open chat is in the Timeline, once, also after it closes, is compacted or is reset |
+| 117 | Timeline: empty automatic runs do not push old chats out | 3.1.0 | `timeline-every-chat.test.mjs` | empty automatic runs do not push old chats out: the server half fills the Timeline |
+| 118 | One-click YOLO (no approval prompts) for one chat on each row | 3.1.0 | `row-yolo.test.mjs` | Y1 a chat row has one zap on the title line, after the status icons |
+| 119 | The same with real gateways: only that chat, and it stays on after a close | 3.1.0 | `row-yolo-live.test.mjs` | Y4 Y10 a shared gateway: on for that chat only, also after it closes, and a real turn runs without a question |
+| 120 | One sprite for the state of a chat: needs you, crew, helpers, working, stopped or failed, done (quiet is off) | 3.1.0 | `state-sprites.test.mjs` | S1 the priority table: one sprite at most, for the most urgent state |
+| 121 | "Only subagents run" is a real state | 3.1.0 | `state-sprites.test.mjs` | S3 a real turn that starts a subagent and ends: Hermes says idle and counts the subagent, and the row shows the helpers |
+| 122 | Hot prompt cache as a flame with three sizes | 3.1.0 | `cache-flame.test.mjs` | L1 three sizes by the time that is left: the limits at 50 and 10 minutes, and no flame when cold |
+| 123 | How the last turn ended: done, stopped by the user, failed | 3.1.0 | `last-turn.test.mjs` | L3 L4 L5 L8 L9 L12 L13 the end of a turn, and the mark for it |
+| 124 | The same with real turns on both gateways | 3.1.0 | `last-turn-live.test.mjs` | L3 to L6, L9, L11, L12, L14 a shared gateway process: the same, a withdrawn message, and a shutdown |
+| 125 | The zap says OFF only for 10 seconds after a fresh read | 3.1.0 | `row-yolo-live.test.mjs` | R2a R2b a shared gateway: another client turns YOLO on, and a restart; the zap never says OFF while a command runs |
+| 126 | The zap never changes the chat of another profile | 3.1.0 | `row-yolo-live.test.mjs` | R1 the same chat id in two profiles: a click on the row of `work` does not change the chat of `default` (real gateway) |
+| 127 | The zap refuses a Hermes older than 0.21.5 | 3.1.0 | `row-yolo.test.mjs` | R3 a Hermes that does not refuse a dead id: nothing is written, and the zap of that agent is disabled with the reason |
+| 128 | No live state from half an answer or from an old one | 3.1.0 | `state-sprites.test.mjs` | R6 an answer older than 30 seconds is not shown: no sprite, no flame, no last turn, no summary |
+| 129 | Every row and bulk action works on a shared gateway, also for a compacted or reset chat, from each view | 3.1.0 | `live-backend.test.mjs` | every row and bulk action from All agents, Projects and Timeline |
+| 130 | A compacted or reset chat at work is not deleted, archived or moved in bulk | 3.1.0 | `chat-ids.test.mjs` | D4 R1 a compacted chat at work is refused by row and bulk Delete and Archive, and nothing is sent to change it |
+| 131 | A refusal of Hermes is told in plain words | 3.1.0 | `chat-ids.test.mjs` | E1 E2 a refusal of Hermes is told in plain words; an unknown error keeps its text |
 
 ## Removed or replaced
 

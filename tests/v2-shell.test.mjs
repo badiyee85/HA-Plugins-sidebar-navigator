@@ -117,7 +117,7 @@ test('v2 Move to project lists the agent’s other projects and moves the chat o
   ]
   setQueryMock(options => (options.queryKey.includes('projects-list') ? { status: 'success', data: { projects } } : { status: 'pending', data: null }))
   const calls = []
-  setRouteMockHandler((method, params, meta) => { calls.push([method, params, meta?.route?.profile]); return {} })
+  setRouteMockHandler((method, params, meta) => { calls.push([method, params, meta?.route?.profile]); return method === 'session.active_list' ? { sessions: [] } : {} })
   const invalidated = []
   const original = queryClient.invalidateQueries
   queryClient.invalidateQueries = async q => { invalidated.push(q.queryKey) }

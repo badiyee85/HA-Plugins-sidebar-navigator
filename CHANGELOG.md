@@ -2,6 +2,83 @@
 
 Dates are commit dates. Newest first. Older versions: see `git log`.
 
+## 3.1.0 (2026-12-25)
+
+**Each row shows what its chat does, a new zap turns approval prompts off for one chat, and a set of faults is fixed.** All features of 3.0.0 stay. The table of all features, each with its test, is `docs/FEATURES-ONE.md`.
+
+**Read this before you use the zap:** one click turns off the approval prompts of that chat. Hermes then runs its commands without asking. There is no confirm dialog. The setting stays with the chat until you turn it off.
+
+### Added
+
+- **Zap (YOLO) on each chat row**, in **All agents**, **Projects** and **Timeline**. One click turns approval prompts off for that chat, and one more click turns them on again. It works for an open chat and for a closed one, on the agent that owns the chat. It never changes a whole agent. The zap needs Hermes 0.21.5 or later. On an older one it changes nothing, is disabled and says why.
+- The zap has four looks: **on**, **off**, **not read** (dashed) and **off for the whole agent** (`approvals.mode: off`, disabled). It shows **off** only for 10 seconds after a click that turned YOLO off and then read the state from Hermes.
+- **State sprite** at the start of a row: the chat needs you, works with subagents, only its subagents work, or works. The tooltip says the state in words.
+- **Last-turn mark** when nothing happens now: the last turn was stopped, failed, or is complete while the prompt cache still has more than 50 minutes.
+- **Hot-cache flame** in three sizes: more than 50 minutes left, 10 to 50, and less than 10. It takes the place of the green badge.
+
+### Changed
+
+- The sprite replaces the dot, the needs-you, quiet and subagent badges, `❓` and the moving border of a working chat. A row with only background work keeps its dot and border.
+- The sprites and the flame have fixed colours, not theme colours. They stand still when your system asks for reduced motion.
+- Navigator no longer says that a turn is silent. Hermes gives no time of the last output, so a chat that only started long ago counted as quiet. The `quiet` badge and count do not show.
+- No live state shows from an answer that is more than 30 seconds old.
+- When Hermes refuses a change on purpose, the message gives the reason in plain words.
+- The note about older chats in the Timeline shows only when a chat can be missing.
+
+### Fixed
+
+- **Timeline:** on a shared (canonical) gateway the open chats, so the newest ones, were missing. Old chats were missing when a profile had many empty automatic runs. An archived chat does not come back.
+- **Delete** (row and bulk) works on a shared gateway. Each one failed there.
+- **Branch** and **Move** work for a chat that was compacted or reset, also from **All agents** and **Projects**.
+- **Archive**, **Delete** and bulk **Move** refuse a compacted or reset chat that is at work. Archive went through before.
+- **Archive** of a chat that was reset now takes it out of **All agents**, **Projects** and the **Timeline**, and it stays out.
+- A compacted or reset chat shows its state and counts in each view. A Delete removes its marks under each of its ids. An action on one part of a split chat stays on that part.
+- **The same chat id in two profiles** (for example after a copy of a profile): when the chat of the other profile was open, **Rename** changed its title, **Export** wrote its transcript, **Delete** closed it and **Move** moved it. Now Navigator asks Hermes which profile has the chat open, and changes nothing that belongs to the other one.
+- **All agents** on a machine with more than 500 chats and more than 10 agents left out the old chats of the later agents. Now it reads each agent.
+- A bulk **Move** or **Archive** skips a chat that starts a turn while the batch runs, except in the last second.
+- **Rename** and **Export** of a chat of another agent keep the connection until they are done. They could fail with "session not found".
+
+### Known limits
+
+The zap:
+
+- After a start of Desktop, a zap shows **not read** until Hermes sends an event for that chat or you click. No list holds this setting. A change that another program makes shows late.
+- A shared gateway that a person started by hand with `--yolo` or `HERMES_YOLO_MODE=1` runs all commands without asking, and no answer of Hermes shows it. The zap can then show **off** for 10 seconds, and that is wrong.
+- A shared gateway sends no event for the change. In an open chat, `⌘K` then shows the old state, and one `/yolo` can repeat the change and not undo it, until the next event of that chat.
+- On a standalone gateway, a closed chat shows **not read** after you turn YOLO off.
+- A standalone Hermes in a home of its own (not the default home and no profile) names itself `custom` in its events, so there only your clicks set the state.
+- A prompt that already waits stays when you turn YOLO on.
+
+The same chat id in two profiles:
+
+- Both rows show the same live state, and Hermes keeps one YOLO setting, one set of approvals and one set of waiting prompts for them.
+- Hermes 0.21.5 or older does not say which profile has a chat open. There, and when one of the check requests fails, Navigator opens the chat of the row to compare, and closes it at once. In that moment a stored YOLO of that chat also applies to the other chat. On 0.21.6 or later, the close also ends the live state of the other chat (YOLO, approvals, waiting prompts, background work).
+- If the other profile opens its chat while Navigator has the chat of the row open, the close ends the live state of both. The same can happen with an old id of a compacted chat (not tested).
+
+States and lists:
+
+- The last-turn marks know only the chats that this Desktop opened since its start. They change with the 10-second poll, only for the agent that the window shows. With a prompt cache of 5 minutes, **done** never shows.
+- Hermes does not say who stopped a turn. A stop from another client shows as stopped too, and an edit or **Send now** in a running turn can show it for a moment.
+- A bulk action does not see a turn that starts less than one second before the change of its chat.
+- A chat that another place archives can stay for up to 1 minute in the **Timeline** and 5 minutes in **All agents**.
+- Hermes gives at most 200 open chats of a shared gateway. The Timeline then shows its note if a chat can be missing.
+- For an agent with more than 500 chats of its own, on another machine than that of the chat in focus, or after the first 9 other agents, old chats can be missing. The panel names that agent.
+- A reset chat that you restore in Desktop while it is open is not in Hermes's list of open chats until it closes. Navigator shows it.
+- A chat that is reset after its row was drawn can come back after an Archive, when the list of that agent is cut and its server half does not answer.
+- From 3.0.0: the app shows no Update button for a 0.12.x installed in the app. The answers in the trail need Hermes 1.0.3 or later. A message that you send while the agent is at work is not kept in the trail. A turn that starts between the check and the close of a **Delete** ends (not on a shared gateway).
+- Not tested in a Desktop window, with a remote backend, on two machines, on macOS or on Windows.
+
+### Disclosure
+
+- **New power:** Navigator can turn the approval prompts of one chat off (`config.set` with `yolo`). For a chat that is not open, it resumes and closes the chat for this. On a standalone gateway that marks the chat ended, and `hermes sessions prune` selects ended chats. For a chat of another agent this can start its backend.
+- New gateway requests: `config.set`, `config.get` (`profile`, `yolo`, `approvals.mode`), `session.status`, `session.mutate` (delete, and archive of one part of a reset chat). `session.archive` without an id and `config.set` `fast` `status` are version checks that change nothing.
+- Navigator also listens to the `session.info`, `message.start` and `gateway.ready` events, and reads the status in `message.complete`. It keeps the results in memory only.
+- On a standalone gateway, Rename, Export, Delete, Move and the zap of an open chat send three more requests that only read. If a provider plugin shows account usage in `/status`, Hermes reads that usage once for one of them.
+- More reads: the Timeline reads the open chats of a shared gateway at each refresh, and the saved chats of the one profile it shows at most once a minute (also the plugin route `/sessions/recent`, and up to 10 pages of the gateway's list). **All agents** reads each agent of a machine with more than 500 chats, at most once in 5 minutes unless you refresh. A bulk action reads the running chats at most once a second.
+- A Delete on a shared gateway removes the whole chat, also the part before a compaction or a reset. It opens the chat for a moment first, and the chat stays open there if Hermes refuses.
+- The server half did not change: the same tool, hooks, routes and store, and the same two undocumented values of Hermes.
+- No new poll, no request for each row, and no usage request (`session.usage`).
+
 ## 3.0.0 (2026-12-24)
 
 **Navigator gets a server half: Decisions and Notes.** All features of 0.12.2 stay. The table of all features, each with its test, is `docs/FEATURES-ONE.md`.
@@ -63,7 +140,7 @@ Dates are commit dates. Newest first. Older versions: see `git log`.
 - Fixed: the **All agents** list refreshes after delete, archive, move, rename, branch and create.
 - Fixed (docs): the README's GitHub install command used `--subdir`, which Hermes does not have. The working form is `hermes plugins install badiyee85/HA-Plugins-sidebar-navigator#desktop-plugin`.
 - Not changed: chats that an earlier version hid stay hidden. This version does not show them again by itself, because Hermes hides other chats on purpose with the same flag.
-- Known limits: a chat that starts a turn after the check of a batch is not skipped. A chat that you opened a moment ago counts as running while its agent starts (about 2 seconds in our test); it is skipped and stays selected. A client that opens a chat in the moment between the last check and the close of an export can still lose it.
+- Known limits: a chat that starts a turn after the check of a batch is not skipped (fixed in 3.1.0, except for the last second). A chat that you opened a moment ago counts as running while its agent starts (about 2 seconds in our test); it is skipped and stays selected. A client that opens a chat in the moment between the last check and the close of an export can still lose it.
 - Disclosure: one Archive makes one backend call, as before. If a shared backend asks for a resume first, it makes up to six (`session.archive`, `session.active_list`, `session.resume`, `session.archive`, `session.active_list`, `session.close`). Export and Rename make one more `session.active_list`. Export and Rename of a chat that is not open close it again, and Hermes marks a closed chat as ended (as in earlier versions); `hermes sessions prune` selects ended chats. A bulk action makes one more `session.active_list` for the batch. An action on a chat also reads the All agents list again (one read for each machine) while that tab is open. No new data leaves the machine.
 - Tests: `tests/archive.test.mjs`, `tests/bulk-running.test.mjs`, `tests/where-route.test.mjs`, `tests/storage-full.test.mjs`, `tests/borrowed-runtime.test.mjs` and `tests/all-recent-refresh.test.mjs` are new. `tests/live-backend.test.mjs` runs the same cases against the real gateway, Desktop's own canonical protocol and storage modules, and the real install parser. The old bulk test used a stored id as the key of the busy map, which Desktop never does; it is corrected. Cases, choices and limits: `docs/FIX-BRIEF-0.12.2.md`.
 
@@ -89,7 +166,7 @@ Dates are commit dates. Newest first. Older versions: see `git log`.
 ## 0.10.2 (2026-12-14)
 - Fixed: on a Desktop that is connected to a remote Hermes, every session row showed a neutral grey dot. The row drew Desktop's status dot only for a route with `mode: 'local'`. It now draws it for every chat on the machine the window is connected to, local or remote, so a row shows Desktop's own colours: a turn in progress, a chat that waits for your answer, finished and unread, background work.
 - Fixed: the activity arc on the focused chat also shows on such a remote Desktop.
-- Known limit: the arc shows only on the chat in focus. Desktop keys `host.state.busyBySession` by runtime id and a row holds the stored id, so the per-row lookup never matches. The same lookup feeds the "N active" count on a project header and the bulk-action skip of chats in a turn (the backend itself refuses to delete a live chat).
+- Known limit: the arc shows only on the chat in focus. Desktop keys `host.state.busyBySession` by runtime id and a row holds the stored id, so the per-row lookup never matches. The same lookup feeds the "N active" count on a project header and the bulk-action skip of chats in a turn (the backend itself refuses to delete a live chat). (Fixed: rows and cards in 0.11.0, the bulk skip in 0.12.2.)
 - Known limit: a chat on a connected machine other than the window's keeps the neutral dot. Desktop holds no live status for it.
 - Disclosure: no change. The fix adds no backend call.
 

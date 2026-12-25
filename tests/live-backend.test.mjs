@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { after, before } from 'node:test'
+import * as nav from '../desktop-plugin/desktop/plugin.js'
 import plugin, {
   addToSelection,
   archiveSession,
@@ -37,7 +38,10 @@ import plugin, {
   requestForRoute,
   resetSessionListWire,
   sessionListQuery,
+  invalidateRoute,
+  setPluginContext,
   withStoredSession,
+  SessionBrowser,
   SessionRow,
   getAllRouteTags,
   getSessionColorOverride,
@@ -51,10 +55,12 @@ import plugin, {
   bulkTag,
   readSessionTagsMap
 } from '../desktop-plugin/desktop/plugin.js'
-import { host, resetRouteMocks, setRouteMockHandler } from './sdk-stub.mjs'
+import { host, resetRouteMocks, setQueryMock, setRouteMockHandler } from './sdk-stub.mjs'
+import { AT_WORK, actionMatrix, expectedMatrix } from './live/action-matrix.mjs'
+import { desktopOn } from './live/desktop-client.mjs'
 import { loadDesktopModule } from './live/desktop-module.mjs'
 import { renderWith } from './react-stub.mjs'
-import { liveBackendAvailable, runLivePython, startGateway } from './live/gateway.mjs'
+import { liveBackendAvailable, runLivePython, startCanonicalGateway, startGateway } from './live/gateway.mjs'
 import { canonicalBackend } from './session-list-backends.mjs'
 
 const route = { connectionId: '__legacy_active__', mode: 'legacy', profile: 'default', targetProfile: 'default' }
@@ -559,7 +565,7 @@ test('every session.list request the plugin sends to a canonical gateway passes 
     resetSessionListWire()
     setRouteMockHandler(backend.handler)
     await sessionListQuery(route).queryFn()
-    sent.push(...backend.calls)
+    sent.push(...backend.calls, ...backend.liveCalls)
   }
   const unique = [...new Map(sent.map(params => [JSON.stringify(params), params])).values()]
   assert.ok(unique.length >= 4, `exercised the first page, later pages and the no-picker rung (${unique.length})`)
@@ -899,5 +905,485 @@ test('bulk Archive skips a chat whose turn is running; an open idle chat and a s
     await gw.call('__set_running__', { session_id: runningRt, running: false })
     await gw.call('session.close', { session_id: runningRt })
     await gw.call('session.close', { session_id: idleRt })
+  }
+})
+
+test('K3 the same chat id in two profiles of one gateway: each action reaches the chat of its own row, and the open chat of the other profile stays as it is (real gateway)', { skip }, async () => {
+  const both = await startGateway({ ownRoot: true })
+  const agent = profile => ({ connectionId: 'local', mode: 'local', profile, targetProfile: profile })
+  const [home, work] = [agent('default'), agent('work')]
+  const SAME = { id: 'same-id', title: 'Same', message_count: 4 }
+  const stored = async () => Object.fromEntries(await Promise.all(['default', 'work'].map(async name => [name, await both.call('__stored__', { name, id: 'same-id' })])))
+  const open = async () => (await both.call('session.active_list', {})).sessions.map(row => row.id)
+  const asks = async () => !(await both.call('__guard__', { session_id: 'same-id' })).approved
+  try {
+    await both.call('__mode__', { mode: 'manual' })
+    await both.seed({ sessions: [{ id: 'same-id', cwd: '/tmp', messages: 4 }] })
+    await both.call('__second__', { name: 'work', ids: ['same-id'] })
+    resetRouteMocks()
+    // As Desktop does for a profile that this gateway serves too: it adds `profile`.
+    setRouteMockHandler((method, params, extra) => both.call(method, extra?.route?.profile === 'work' ? { ...params, profile: 'work' } : params))
+    await nav.setSessionYolo(SAME, home, true)
+    const { session_id: theirs } = await both.call('session.resume', { session_id: 'same-id', lazy: true, profile: 'work' })
+    const before = await stored()
+    assert.deepEqual([before.default.yolo, before.work.yolo, await asks()], [true, false, true], 'control: YOLO is stored for the chat of `default`, and the open chat of `work` asks')
+
+    await assert.rejects(renameSession(SAME, home, 'Renamed in default'), /not renamed.*another profile/)
+    await assert.rejects(fetchSessionMessages(SAME, home), /not exported.*another profile/)
+    assert.deepEqual([(await stored()).default.title, (await stored()).work.title], [before.default.title, before.work.title])
+    assert.deepEqual([await open(), await asks()], [[theirs], true], 'only the chat of `work` is open, and it still asks')
+    assert.deepEqual((await fetchSessionMessages(SAME, work)).map(m => m.text), ['dummy', 'dummy'])
+    assert.deepEqual([await open(), await asks()], [[theirs], true])
+
+    for (const [action, text] of [['delete', /not deleted.*another profile/], ['move', /not moved.*another profile/]]) {
+      const { done, failed } = await bulkMutate(action, ['same-id'], home, { cwd: '/usr' })
+      assert.deepEqual(done, [], action)
+      assert.match(failed[0].error.message, text)
+      const now = await stored()
+      assert.deepEqual([now.default.there, now.work.there, now.default.cwd, now.work.cwd], [true, true, before.default.cwd, before.work.cwd], action)
+      assert.deepEqual([await open(), await asks()], [[theirs], true], action)
+    }
+    // Control: Hermes itself refuses the delete, and a move of the one chat moves both.
+    await assert.rejects(both.call('session.delete', { session_id: 'same-id' }), /cannot delete an active session/)
+    await both.call('session.workspace.move', { session_key: 'same-id', cwd: '/var' })
+    assert.deepEqual([(await stored()).default.cwd, (await stored()).work.cwd], ['/var', '/var'])
+
+    host.ensureAgent = async () => {}
+    const copy = await branchSession(SAME, home)
+    assert.equal((await fetchSessionMessages({ id: copy }, home)).length, 4, 'Branch copies the chat of `default`')
+    assert.deepEqual((await bulkMutate('archive', ['same-id'], home)).done, ['same-id'])
+    const after = await stored()
+    assert.deepEqual([after.default.archived, after.work.archived, (await open()).includes(theirs)], [true, false, true])
+
+    // The other chat is closed now: the actions work, and still only for the chat of the row.
+    await both.call('session.close', { session_id: theirs })
+    await renameSession(SAME, home, 'Renamed in default')
+    assert.deepEqual([(await stored()).default.title, (await stored()).work.title], ['Renamed in default', before.work.title])
+    assert.deepEqual((await fetchSessionMessages(SAME, home)).map(m => m.text), [0, 1, 2, 3].map(i => `message ${i} of same-id`))
+    assert.deepEqual((await bulkMutate('move', ['same-id'], home, { cwd: '/usr' })).done, ['same-id'])
+    assert.deepEqual([(await stored()).default.cwd, (await stored()).work.cwd], ['/usr', '/var'])
+    await both.call('session.resume', { session_id: 'same-id', lazy: true })
+    assert.deepEqual((await bulkMutate('delete', ['same-id'], home)).done, ['same-id'], 'its own open chat is closed first')
+    assert.deepEqual([(await stored()).default.there, (await stored()).work.there], [false, true])
+  } finally {
+    host.ensureAgent = undefined
+    resetRouteMocks()
+    await both.stop()
+  }
+})
+
+// ── The Timeline shows every chat ─────────────────────
+// Against a REAL shared (canonical) gateway process and Desktop's own protocol class: the rows are
+// the ones that SessionBrowser renders, and each action is read back from state.db.
+const sharedSkip = skip || (await loadDesktopModule('api/canonical-protocol.ts') ? false : 'no Hermes Desktop source checkout found, or this Node cannot load it')
+const DESKTOP_READ = '/api/profiles/sessions?limit=500&offset=0&min_messages=0&archived=exclude&order=created&profile='
+
+function walkTree(node, out = []) {
+  if (node == null || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const n of node) walkTree(n, out); return out }
+  out.push(node)
+  walkTree(node.props?.children, out)
+  return out
+}
+
+/** The Timeline as it renders: { rows, ids, note }. */
+async function renderTimeline() {
+  const data = await sessionListQuery(route).queryFn()
+  setQueryMock(options => ({ status: 'success', data: options.queryKey.includes('sessions') ? data : { projects: [] } }))
+  try {
+    const tree = walkTree(SessionBrowser({ route }))
+    const rows = tree.filter(n => n.type === SessionRow).map(n => n.props.session)
+    return { rows, ids: rows.map(row => row.id), note: tree.find(n => n.props?.['data-cap-note'])?.props.children ?? null }
+  } finally {
+    setQueryMock(null)
+  }
+}
+
+/** Desktop on a gateway: `list` is its read of state.db, `rest` reaches the server half. */
+function useDesktop(request, list, rest) {
+  resetRouteMocks()
+  resetSessionListWire()
+  setRouteMockHandler(request)
+  host.listPersistedSessions = list
+  setPluginContext({ rest })
+  // A legacy route has no connection id, and neither has its chat in focus.
+  host.state.focusedSessionOwner.set({ connectionId: '', profile: 'default' })
+}
+function leaveDesktop() {
+  host.state.focusedSessionOwner.set({ connectionId: 'local', profile: 'default' })
+  delete host.listPersistedSessions
+  setPluginContext({})
+  resetSessionListWire()
+  resetRouteMocks()
+}
+
+const useShared = async shared => useDesktop(
+  await desktopOn(shared),
+  (_route, { profile }) => shared.call('__http__', { path: DESKTOP_READ + profile }),
+  path => shared.call('__http__', { path: `/api/plugins/ha-sidebar-navigator${path}` })
+)
+const count = (list, value) => list.filter(item => item === value).length
+const emptyRuns = (n, at = 100, source = 'cron') => Array.from({ length: n }, (_, i) => ({ id: `run-${at}-${i}`, source, messages: 0, at: at + i }))
+// A shared gateway lists a cron row only when it made that run itself, so an old empty chat takes the place of a run there.
+const emptyChats = (n, at) => emptyRuns(n, at, 'cli')
+const OLD = [{ id: 'old-1', title: 'Old one', at: 900000 }, { id: 'old-2', title: 'Old two', at: 900100 }]
+
+test('an open chat is in the Timeline, once, also after it closes, is compacted or is reset; each row action reaches it (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    await useShared(shared)
+    const chat = async (text, turns) => (await shared.call('__chat__', { text, turns })).id
+    const stored = async () => shared.call('__rows__')
+    const change = async (id, operation) => {
+      const held = await shared.call('session.resume', { session_id: id })
+      await shared.call('session.mutate', { session_id: id, request_id: `${operation}-${id}`, expected_revision: held.revision, expected_generation: held.execution_generation, operation, payload: {} })
+      const tip = Object.entries(await stored()).find(([, row]) => row.parent === id)?.[0]
+      assert.ok(tip, `control: ${operation} gave the chat a second id`)
+      return tip
+    }
+
+    const open = await chat('an open chat', 1)
+    const inHistory = (await shared.call('session.list', { scope: 'stored', picker: true, limit: 200 })).sessions.map(row => row.id)
+    assert.equal(inHistory.includes(open), false, 'control: the stored list of the gateway leaves an open chat out')
+    let shown = await renderTimeline()
+    assert.deepEqual(shown.ids, [open], 'the open chat shows')
+    assert.equal(shown.rows[0].preview, 'an open chat 0')
+    await shared.call('__close__', { session_id: open })
+    assert.deepEqual((await renderTimeline()).ids, [open], 'and stays when it closes')
+
+    const compacted = await chat('a long chat '.repeat(40), 5)
+    const compactedTip = await change(compacted, 'compress')
+    const reset = await chat('a chat with a reset', 1)
+    const resetTip = await change(reset, 'reset')
+    for (const state of ['open', 'closed']) {
+      if (state === 'closed') for (const id of [compacted, reset]) await shared.call('__close__', { session_id: id })
+      invalidateRoute(route)
+      const { ids } = await renderTimeline()
+      assert.equal(new Set(ids).size, ids.length, `${state}: no id twice`)
+      assert.deepEqual([count(ids, compacted), count(ids, compactedTip)], [1, 0], `${state}: the compacted chat shows once, by the id that the gateway uses`)
+      assert.equal(count(ids, resetTip), 0, `${state}: the reset chat has no second row`)
+      // A closed chat that was reset has no message yet, so it does not show (as before).
+      assert.equal(count(ids, reset), state === 'open' ? 1 : 0, state)
+    }
+
+    // Row actions, on a row of each source: open now, closed (the stored list), and known only from state.db.
+    await shared.call('__seed__', { sessions: [...emptyChats(520, 5000), ...OLD] })
+    const make = {
+      open: async () => { const id = await chat('act on me '.repeat(40), 4); await change(id, 'compress'); return id },
+      closed: async () => { const id = await make.open(); await shared.call('__close__', { session_id: id }); return id }
+    }
+    make['behind the window'] = make.closed
+    const actions = {
+      open: async row => assert.equal((await host.request('session.resume', { session_id: row.id })).session_id, row.id),
+      rename: async row => { await renameSession(row, route, `New ${row.id.slice(-6)}`); return db => assert.ok(Object.values(db).some(r => r.title === `New ${row.id.slice(-6)}`)) },
+      export: async row => assert.ok((await fetchSessionMessages(row, route)).length > 0),
+      branch: async row => {
+        const copy = await branchSession(row, route)
+        assert.ok(copy, String(host.lastNotificationError?.err?.message))
+        const { ids } = await renderTimeline()
+        assert.deepEqual([count(ids, row.id), count(ids, copy)], [1, 1], 'the chat and its branch are two chats')
+      },
+      move: async row => { assert.deepEqual((await bulkMutate('move', [row.id], route, { cwd: '/var' })).done, [row.id]); return db => assert.equal(db[row.id].cwd, '/var') },
+      archive: async row => { assert.deepEqual((await bulkMutate('archive', [row.id], route)).done, [row.id]); return db => assert.equal(db[row.id].archived, 1) }
+    }
+    for (const [source, create] of Object.entries(make)) {
+      const id = await create()
+      // Newer empty runs push a closed chat out of the 500 rows of the stored list.
+      if (source === 'behind the window') await shared.call('__seed__', { sessions: emptyChats(520, -99000) })
+      const window = []
+      for (let cursor, page = 0; page < 3 && (page === 0 || cursor); page += 1) {
+        const answer = await shared.call('session.list', { scope: 'stored', picker: true, limit: page < 2 ? 200 : 100, ...(cursor ? { cursor } : {}) })
+        window.push(...answer.sessions.map(row => row.id))
+        cursor = answer.next_cursor
+      }
+      assert.equal(window.includes(id), source === 'closed', `control: ${source}`)
+      for (const [name, act] of Object.entries(actions)) {
+        invalidateRoute(route)
+        delete host.lastNotificationError
+        const row = (await renderTimeline()).rows.find(r => r.id === id)
+        assert.ok(row, `${source}: the chat shows before ${name}`)
+        const check = await act(row)
+        check?.(await stored())
+        if (source !== 'open' && name === 'open') await shared.call('__close__', { session_id: id })
+      }
+      invalidateRoute(route)
+      assert.equal((await renderTimeline()).ids.includes(id), false, `${source}: an archived chat leaves the Timeline`)
+    }
+  } finally {
+    leaveDesktop()
+    await shared.stop()
+  }
+})
+
+test('more than 500 empty sessions do not push old chats out of the Timeline, with and without the server half (real shared gateway)', { skip: sharedSkip }, async () => {
+  for (const serverHalf of [true, false]) {
+    const shared = await startCanonicalGateway({ serverHalf })
+    try {
+      await useShared(shared)
+      await shared.call('__seed__', { sessions: [{ id: 'recent', title: 'Recent', at: 5 }, ...emptyChats(620, 100), ...OLD,
+        { id: 'root', title: 'Long', at: 910000, compressed: true }, { id: 'tip', at: 905000, parent: 'root' },
+        { id: 'telegram-1', source: 'telegram', at: 920000 }] })
+      const { id: open } = await shared.call('__chat__', { text: 'open now' })
+      const window = await shared.call('session.list', { scope: 'stored', picker: true, limit: 200 })
+      assert.equal(window.sessions.filter(row => row.message_count > 0).length, 1, 'control: empty sessions fill the stored list')
+      const sent = []
+      const request = await desktopOn(shared)
+      setRouteMockHandler((method, params) => { sent.push([method, params.scope ?? null]); return request(method, params) })
+
+      const shown = await renderTimeline()
+      // Without the server half, Desktop's page of 500 rows is full of empty sessions. The further pages of the stored
+      // list hold the old chats, but never the messaging chat, because this gateway does not list it.
+      assert.deepEqual(shown.ids, [open, 'recent', 'old-1', 'old-2', 'tip', ...(serverHalf ? ['telegram-1'] : [])], `server half: ${serverHalf}`)
+      assert.equal(shown.note, null)
+      const first = sent.length
+      assert.deepEqual([count(sent.map(String), 'session.list,live'), first], [1, serverHalf ? 4 : 5], 'the requests of one refresh')
+      await renderTimeline()
+      assert.equal(sent.length - first, 4, 'the next refresh asks for no further page')
+      assert.ok(sent.every(([method]) => method === 'session.list'), 'no call for each row')
+    } finally {
+      leaveDesktop()
+      await shared.stop()
+    }
+  }
+})
+
+test('standalone gateway: old chats behind empty runs show, once each, in order of activity, and at no Nous request (real gateway)', { skip }, async () => {
+  const own = await startGateway()
+  try {
+    const sent = []
+    useDesktop(
+      (method, params) => { sent.push(Object.keys(params)); return own.call(method, params) },
+      async () => ({ sessions: (await own.call('__recent__', { order: 'created' })).rows }),
+      path => (path.startsWith('/sessions/recent') ? own.call('__server_half__', { limit: 500 }) : Promise.reject(new Error('404')))
+    )
+    await own.call('__seed_old__', { sessions: [{ id: 'recent', title: 'Recent', at: 50 }, { id: 'open', title: 'Open', at: 60 }, ...emptyRuns(620), ...OLD,
+      { id: 'root', title: 'Long', at: 910000, compressed: true }, { id: 'tip', at: 905000, parent: 'root' }] })
+    await own.call('session.resume', { session_id: 'open', lazy: true })
+    const plain = (await own.call('session.list', { limit: 500 })).sessions
+    assert.equal(plain.some(row => row.id === 'old-1'), false, 'control: empty runs push the old chats out')
+    const before = await own.portalCalls()
+    const shown = await renderTimeline()
+    assert.deepEqual(shown.ids, ['recent', 'open', 'old-1', 'old-2', 'tip'])
+    assert.equal(shown.note, null)
+    assert.deepEqual(sent, [['scope', 'picker', 'limit'], ['limit']], 'no request that this gateway refuses is added')
+    assert.equal(await own.portalCalls(), before)
+  } finally {
+    leaveDesktop()
+    await own.stop()
+  }
+})
+
+// ── Row and bulk actions on a shared gateway ───────────
+test('every row and bulk action from All agents, Projects and Timeline, on a plain, a compacted, a reset, a messaging and an API chat, open, closed and at work (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    assert.deepEqual(await actionMatrix(nav, shared), expectedMatrix())
+  } finally {
+    await shared.stop()
+  }
+})
+
+test('Rename and Archive (row and bulk) of a chat that only another client has open (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  const other = (method, params) => shared.call('__other__', { method, params })
+  try {
+    for (const action of ['rename', 'archive', 'bulk archive']) {
+      await useShared(shared) // a Desktop that has resumed no chat
+      const { session_id: id } = await other('session.create', { request_id: action, source: 'cli', cwd: shared.home })
+      await other('prompt.submit', { session_id: id, submission_id: action, text: 'dummy' })
+      const held = async () => (await other('session.active_list', {})).sessions.find(row => row.id === id)
+      for (let i = 0; i < 200 && !((await shared.call('__rows__'))[id]?.messages >= 2 && (await held())?.status === 'idle'); i += 1) await new Promise(resolve => setTimeout(resolve, 50))
+      assert.equal((await held())?.status, 'idle', 'control: the other client has it open')
+      if (action === 'rename') await renameSession({ id }, route, 'Renamed here')
+      if (action === 'archive') { delete host.lastNotification; await archiveSession(id, route); assert.equal(host.lastNotification?.message, 'Session archived') }
+      if (action === 'bulk archive') assert.deepEqual((await bulkMutate('archive', [id], route)).done, [id])
+      const row = (await shared.call('__rows__'))[id]
+      assert.deepEqual(action === 'rename' ? row.title : row.archived, action === 'rename' ? 'Renamed here' : 1)
+      assert.ok(await held(), 'and it is still open there')
+    }
+  } finally {
+    leaveDesktop()
+    await shared.stop()
+  }
+})
+
+test('K1 an archived chat that was reset stays out of All agents, Projects and Timeline, also after a reload, and Desktop can bring it back (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    await useShared(shared)
+    // The ticket of this gateway is for one profile, and it is the only one, so "all" is that one.
+    host.listPersistedSessions = () => shared.call('__http__', { path: `${DESKTOP_READ}default` })
+    const reset = async id => {
+      const held = await shared.call('session.resume', { session_id: id })
+      const done = await shared.call('session.mutate', { session_id: id, request_id: `r-${held.revision}-${id}`, expected_revision: held.revision, expected_generation: held.execution_generation, operation: 'reset', payload: {} })
+      await shared.call('__turn__', { session_id: id, text: 'after the reset' })
+      return done.target_session_id
+    }
+    const views = async ids => {
+      // As after a reload of Desktop: nothing is kept.
+      resetSessionListWire()
+      nav.refreshAllRecent()
+      invalidateRoute(route)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      const has = rows => rows.filter(row => ids.includes(row.id)).length
+      return [has((await fetchAllRecent([route])).rows.map(r => r.session)), has((await host.request('projects.tree', { preview_limit: 100 })).projects.flatMap(p => p.previewSessions || [])), has((await sessionListQuery(route).queryFn()).sessions)]
+    }
+    const realNow = Date.now
+    for (const state of ['open', 'closed']) for (const when of ['before the row was drawn', 'after it', 'after it, in the Timeline']) {
+      const { id } = await shared.call('__chat__', { text: 'dummy', turns: 1 })
+      const ids = [id, await reset(id)]
+      if (when === 'before the row was drawn') ids.push(await reset(id))
+      const row = when.endsWith('Timeline') ? { id, message_count: 2 } : { id: ids.at(-1), message_count: 2, _lineage_ids: [...ids] }
+      if (when !== 'before the row was drawn') ids.push(await reset(id))
+      if (state === 'closed') await shared.call('__close__', { session_id: id })
+      const name = `${state}, reset ${when}`
+      assert.deepEqual(await views(ids), [1, 1, 1], `control: ${name}`)
+      SessionRow({ session: row, route })
+      delete host.lastNotification
+      await archiveSession(row.id, route)
+      assert.equal(host.lastNotification?.message, 'Session archived', host.lastNotificationError?.err?.message)
+      // Later than the time for which Navigator itself keeps the row out.
+      Date.now = () => realNow() + 61_000
+      try { assert.deepEqual(await views(ids), [0, 0, 0], name) } finally { Date.now = realNow }
+      const db = await shared.call('__rows__')
+      assert.equal(ids.every(key => db[key]?.messages > 0), true, 'nothing is deleted')
+      // Desktop's Archived chats: it restores the part that its list shows.
+      const [archived] = (await shared.call('__http__', { path: DESKTOP_READ.replace('exclude', 'only') + 'default' })).sessions.filter(r => ids.includes(r.id))
+      assert.equal(archived.id, ids.at(-1))
+      await shared.call('session.mutate', { session_id: archived.id, request_id: `u-${archived.id}`, expected_revision: archived.runtime_revision, operation: 'sidebar', payload: { archived: false } })
+      Date.now = () => realNow() + 61_000
+      try { assert.deepEqual(await views(ids), [1, 1, 1], `${name}: restored`) } finally { Date.now = realNow }
+    }
+  } finally {
+    leaveDesktop()
+    await shared.stop()
+  }
+})
+
+test('K1 Archive of a compacted and of a reset chat: no false "failed"; when the second flag fails, an error shows, the chat stays in the lists, and a second Archive takes it out (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    await useShared(shared)
+    host.listPersistedSessions = () => shared.call('__http__', { path: `${DESKTOP_READ}default` })
+    const change = async (id, operation) => {
+      const held = await shared.call('session.resume', { session_id: id })
+      await shared.call('session.mutate', { session_id: id, request_id: `${operation}-${id}`, expected_revision: held.revision, expected_generation: held.execution_generation, operation, payload: {} })
+      const rows = await shared.call('__rows__')
+      return Object.keys(rows).find(key => rows[key].parent === id)
+    }
+    const inLists = async ids => {
+      resetSessionListWire()
+      nav.refreshAllRecent()
+      invalidateRoute(route)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      const has = rows => rows.some(row => ids.includes(row.id))
+      return [has((await fetchAllRecent([route])).rows.map(r => r.session)), has((await sessionListQuery(route).queryFn()).sessions)]
+    }
+    const request = await desktopOn(shared)
+    const said = async run => { delete host.lastNotification; delete host.lastNotificationError; await run(); return host.lastNotificationError?.err?.message ?? host.lastNotification?.message }
+    const realNow = Date.now
+    for (const kind of ['compress', 'reset']) for (const state of ['open', 'closed']) for (const fails of kind === 'reset' ? ['no', 'before Hermes', 'after Hermes'] : ['no']) {
+      const { id } = await shared.call('__chat__', { text: 'a long chat '.repeat(40), turns: 4 })
+      const tip = await change(id, kind)
+      assert.ok(tip, `control: ${kind} gives a second id`)
+      if (kind === 'reset') await shared.call('__turn__', { session_id: id, text: 'after the reset' })
+      if (state === 'closed') await shared.call('__close__', { session_id: id })
+      const name = `${kind}, ${state}, fails: ${fails}`
+      const row = { id: tip, message_count: 4, _lineage_ids: [id, tip] }
+      SessionRow({ session: row, route })
+      let sent = 0
+      let broken = fails !== 'no'
+      setRouteMockHandler(async (method, params) => {
+        if (method === 'session.mutate') {
+          sent += 1
+          if (broken && fails === 'before Hermes') throw new Error('the connection is gone')
+          const answer = await request(method, params)
+          if (broken) throw new Error('the connection is gone')
+          return answer
+        }
+        return request(method, params)
+      })
+      assert.deepEqual(await inLists([id, tip]), [true, true], `control: ${name}`)
+      if (broken) {
+        assert.equal(await said(() => archiveSession(tip, route)), 'the connection is gone', name)
+        assert.ok(sent, 'control')
+        if (fails === 'before Hermes') assert.equal((await inLists([id, tip]))[0], true, `${name}: the user can try again`)
+        broken = false
+      }
+      assert.equal(await said(() => archiveSession(tip, route)), 'Session archived', name)
+      if (kind === 'compress') assert.equal(sent, 0, 'one flag covers a compaction, so there is no second request')
+      Date.now = () => realNow() + 61_000
+      try { assert.deepEqual(await inLists([id, tip]), [false, false], name) } finally { Date.now = realNow }
+    }
+  } finally {
+    leaveDesktop()
+    await shared.stop()
+  }
+})
+
+test('a turn that starts after the running check: Hermes refuses the Delete, the chat stays, and the user reads why (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    await useShared(shared)
+    const { id } = await shared.call('__chat__', { text: 'a long chat '.repeat(40), turns: 4 })
+    const held = await shared.call('session.resume', { session_id: id })
+    await shared.call('session.mutate', { session_id: id, request_id: 'c-1', expected_revision: held.revision, expected_generation: held.execution_generation, operation: 'compress', payload: {} })
+    const before = await shared.call('__rows__')
+    const tip = Object.keys(before).find(key => before[key].parent === id)
+    const row = { id: tip, title: 'Compacted', message_count: 4, _lineage_ids: [id, tip] }
+    const request = await desktopOn(shared)
+    const sent = []
+    let late = true
+    setRouteMockHandler(async (method, params) => {
+      sent.push(method)
+      if (method === 'session.resume' && late) {
+        late = false
+        await shared.call('__start__', { session_id: id, text: 'delete the dummy' })
+        while ((await shared.call('session.active_list')).sessions.find(r => r.id === id)?.status !== 'waiting') await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      return request(method, params)
+    })
+    const slots = []
+    const render = () => walkTree(renderWith(slots, () => SessionRow({ session: row, route })))
+    const remove = async () => {
+      render().find(n => n.type === 'ContextMenuItem' && n.props.variant === 'destructive').props.onSelect()
+      await render().find(n => n.type === 'ConfirmDialog').props.onConfirm()
+    }
+    await remove()
+    assert.equal(sent.at(-1), 'session.mutate', 'control: the running check let it pass')
+    assert.equal(host.lastNotificationError.err.message, AT_WORK)
+    assert.deepEqual(Object.keys(await shared.call('__rows__')).sort(), Object.keys(before).sort(), 'every segment is still there')
+    sent.length = 0
+    await remove()
+    assert.deepEqual(sent, ['session.active_list'], 'now the running check stops it')
+    assert.match(host.lastNotification.message, /still at work/)
+  } finally {
+    leaveDesktop()
+    await shared.stop()
+  }
+})
+
+test('subagents of a compacted chat show on its row in each view (real shared gateway)', { skip: sharedSkip }, async () => {
+  const shared = await startCanonicalGateway()
+  try {
+    await useShared(shared)
+    const { id } = await shared.call('__chat__', { text: 'a long chat '.repeat(40), turns: 4 })
+    const held = await shared.call('session.resume', { session_id: id })
+    await shared.call('session.mutate', { session_id: id, request_id: 'c-1', expected_revision: held.revision, expected_generation: held.execution_generation, operation: 'compress', payload: {} })
+    const db = await shared.call('__rows__')
+    const tip = Object.keys(db).find(key => db[key].parent === id)
+    const timeline = (await sessionListQuery(route).queryFn()).sessions.find(row => row.id === id)
+    const projects = (await host.request('projects.tree', { preview_limit: 100 })).projects.flatMap(p => p.previewSessions || []).find(row => row.id === tip)
+    const all = (await host.listPersistedSessions(null, { profile: 'default' })).sessions.find(row => row.id === tip)
+    await shared.call('__start__', { session_id: id, text: 'start a helper' })
+    let live
+    for (let i = 0; i < 200 && !live?.counts.subagents; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      live = await fetchLiveActivity(route)
+    }
+    assert.deepEqual([timeline, projects, all].map(row => liveStatusForRow(live, route, row)?.subagents), [1, 1, 1])
+  } finally {
+    leaveDesktop()
+    await shared.stop()
   }
 })

@@ -30,6 +30,33 @@ for (const [name, route] of [['legacy', legacy], ['local', local], ['remote', ma
   })
 }
 
+test('K6 a chat that starts a turn while the batch runs is skipped; a quick batch reads the running chats once', async () => {
+  const realNow = Date.now
+  try {
+    for (const [action, method] of [['move', 'session.workspace.move'], ['archive', 'session.archive'], ['delete', 'session.delete']]) {
+      reset()
+      Date.now = realNow
+      const gw = fakeGateway({
+        live: { late: 'idle' },
+        // The first change takes 1.1 seconds, and in this time the user writes in the other chat.
+        during: { [method]: state => { state.runtimes.get('rt-late').status = 'working'; Date.now = () => realNow() + 1100 } }
+      })
+      selectionAtom.set(addToSelection(EMPTY, legacy, ['first', 'late']))
+      const outcome = await bulkMutate(action, ['first', 'late'], legacy, { cwd: '/dummy/b' })
+      assert.deepEqual([outcome.done, outcome.failed, outcome.skipped], [['first'], [], ['late']], action)
+      assert.equal(gw.sent(method).length, 1)
+      assert.match(host.lastNotification.message, /1 skipped \(running\)/)
+      assert.deepEqual(selectionFor(selectionAtom.get(), legacy), ['late'], 'it stays selected')
+    }
+  } finally {
+    Date.now = realNow
+  }
+  reset()
+  const gw = fakeGateway()
+  await bulkMutate('archive', ['a', 'b', 'c'], legacy)
+  assert.equal(gw.sent('session.active_list').length, 1)
+})
+
 test('B1 a chat that is open but idle is not skipped', async () => {
   reset()
   const gw = fakeGateway({ live: { s1: 'idle' } })

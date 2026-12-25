@@ -8,7 +8,9 @@
 //  - canonical: gateway/session_controls.py `list_sessions` (hosted and shared
 //    gateways). No `scope` means LIVE sessions only, `limit` must be 1..200, the
 //    stored scope pages with `cursor` / `next_cursor`, and `picker` adds the row
-//    fields the Navigator shows (preview, cwd, pinned).
+//    fields the Navigator shows (preview, cwd, pinned, last_active_at). An OPEN chat is
+//    never in the stored scope: `open` holds such chats. `live` counts chats that close
+//    between the two reads, so both answers hold them.
 
 export const OUT_OF_SYNC_TAIL = ' — the client and the Hermes backend are out of sync (different versions); run `hermes update` and restart both'
 
@@ -51,31 +53,33 @@ export function permissiveLegacyBackend({ stored = 450 } = {}) {
 
 // `trailingEmptyPage`: like the real stored listing, a history of exactly N full pages
 // answers its last full page with a cursor, and the next page is empty.
-export function canonicalBackend({ stored = 450, live = 2, picker = true, trailingEmptyPage = false } = {}) {
-  const rows = storedRows(stored)
+// `calls` holds the requests for the history, `liveCalls` those for the open chats.
+export function canonicalBackend({ stored = 450, live = 2, picker = true, trailingEmptyPage = false, rows = storedRows(stored), open = [] } = {}) {
   const calls = []
+  const liveCalls = []
+  const answerRow = ({ last_active_at: at, ...row }, params) => ({
+    ...row,
+    session_id: row.id,
+    running: false,
+    ...(params.picker ? { preview: `Preview of ${row.id}`, cwd: '/projects/example', pinned: false, last_active_at: at ?? row.started_at } : {})
+  })
   const allowed = ['scope', 'limit', 'title', 'include_hidden', 'workspace', 'query', 'cursor', ...(picker ? ['picker'] : [])]
   const handler = (method, params) => {
     if (method !== 'session.list') return {}
-    calls.push(params)
+    ;(params.scope === 'live' ? liveCalls : calls).push(params)
     const limit = params.limit ?? 200
     if (Object.keys(params).some(key => !allowed.includes(key)) || !Number.isInteger(limit) || limit < 1 || limit > 200) {
       throw new Error('invalid_params')
     }
     const scope = params.scope ?? 'live'
     if (scope === 'live') {
-      return { sessions: rows.slice(0, live).map(row => ({ ...row, session_id: row.id, running: true })), scope: 'live' }
+      return { sessions: [...open, ...rows.slice(0, live)].slice(0, limit).map(row => answerRow(row, params)), scope: 'live' }
     }
     const offset = params.cursor ? decodeCursor(params.cursor) : 0
-    const page = rows.slice(offset, offset + limit).map(row => ({
-      ...row,
-      session_id: row.id,
-      running: false,
-      ...(params.picker ? { preview: `Preview of ${row.id}`, cwd: '/projects/example', pinned: false } : {})
-    }))
+    const page = rows.slice(offset, offset + limit).map(row => answerRow(row, params))
     const end = offset + page.length
     const exhausted = end >= rows.length && !(trailingEmptyPage && page.length === limit)
     return { sessions: page, scope: 'stored', next_cursor: exhausted ? null : encodeCursor(end) }
   }
-  return { calls, handler }
+  return { calls, liveCalls, handler }
 }

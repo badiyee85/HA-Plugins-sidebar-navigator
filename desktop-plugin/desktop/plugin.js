@@ -176,6 +176,8 @@ export {
   CACHE_WARM_MAX_ENTRIES,
   recordCacheWarmth,
   resetCacheWarmth,
+  recordLastTurn,
+  resetLastTurns,
   QUIET_TURN_MS,
   summarizeLiveActivity,
   fetchLiveActivity,
@@ -183,6 +185,20 @@ export {
   liveStatusForRow,
   formatLiveActivityParts,
   SessionStatusIcons,
+  StateSprite,
+  STATE_SPRITES,
+  SPRITE_COLOURS,
+  CacheFlame,
+  SPRITE_CSS,
+  chatState,
+  YoloButton,
+  YOLO_LOOKS,
+  YOLO_MAX_ENTRIES,
+  yoloParams,
+  yoloChatId,
+  setSessionYolo,
+  recordSessionYolo,
+  resetYolo,
   LiveActivityBar,
   sessionListQuery,
   resetSessionListWire,
@@ -620,6 +636,8 @@ function fetchProjectList(route) {
 // for, refuses a limit above SESSION_PAGE_LIMIT and pages with `cursor`. Each rung
 // below is one way to ask. The plugin moves down a rung only on the refusal that
 // names what the next rung drops, so a real failure is shown and never retried.
+// The canonical stored list leaves out every chat that is OPEN in the gateway, by design:
+// those are in its `scope: 'live'` list, which is read too (readOpenChats).
 const SESSION_PAGE_LIMIT = 200
 const MAX_SESSION_PAGES = 10
 const SESSION_WIRE_MEMO_MS = 5 * 60 * 1000
@@ -631,6 +649,7 @@ const sessionListRungs = new Map()
 
 function resetSessionListWire() {
   sessionListRungs.clear()
+  savedChats.clear()
 }
 
 // A backend from before Hermes checked request fields ignores `scope` and answers a
@@ -651,6 +670,38 @@ function nextSessionListRung(rung, error) {
   return null
 }
 
+/** One page of the canonical stored list, checked. */
+async function readStoredPage(route, asked, limit, cursor) {
+  let answer
+  try {
+    answer = await requestForRoute(route, 'session.list', { ...asked, limit, ...(cursor ? { cursor } : {}) })
+  } catch (error) {
+    if (cursor && error && typeof error === 'object') laterPageFailures.add(error)
+    throw error
+  }
+  if (!Array.isArray(answer?.sessions)) throw new Error('Invalid session list response')
+  if (answer.scope === undefined) {
+    const ignored = new Error('This backend ignores the session.list scope')
+    answeredWithoutScope.add(ignored)
+    throw ignored
+  }
+  // A list of open sessions must never pass for the history.
+  if (answer.scope !== 'stored') throw new Error('Session list did not return stored sessions')
+  return answer
+}
+
+/** The chats that are open in a canonical gateway: at most 200, and there is no further page. */
+async function readOpenChats(route, asked) {
+  try {
+    const answer = await requestForRoute(route, 'session.list', { ...asked, scope: 'live', limit: SESSION_PAGE_LIMIT })
+    if (answer?.scope !== 'live' || !Array.isArray(answer.sessions)) throw new Error('Session list did not return the open chats')
+    return answer.sessions
+  } catch (error) {
+    if (error && typeof error === 'object') laterPageFailures.add(error)
+    throw error
+  }
+}
+
 async function readSessionList(route, rung) {
   const asked = SESSION_LIST_RUNGS[rung]
   if (!asked) {
@@ -660,32 +711,21 @@ async function readSessionList(route, rung) {
   }
   const byId = new Map()
   let cursor
-  for (let page = 0; page < MAX_SESSION_PAGES && byId.size < SESSIONS_LIMIT; page += 1) {
-    let answer
-    try {
-      answer = await requestForRoute(route, 'session.list', {
-        ...asked,
-        limit: Math.min(SESSION_PAGE_LIMIT, SESSIONS_LIMIT - byId.size),
-        ...(cursor ? { cursor } : {})
-      })
-    } catch (error) {
-      if (page > 0 && error && typeof error === 'object') laterPageFailures.add(error)
-      throw error
+  let pages = 0
+  let open = null
+  do {
+    const answer = await readStoredPage(route, asked, Math.min(SESSION_PAGE_LIMIT, SESSIONS_LIMIT - byId.size), cursor)
+    // The first page shows that this is a canonical gateway. The open chats load beside the other pages.
+    if (!open) {
+      open = readOpenChats(route, asked)
+      open.catch(() => {}) // reported by the await below, unless a page fails first
     }
-    if (!Array.isArray(answer?.sessions)) throw new Error('Invalid session list response')
-    if (answer.scope === undefined) {
-      const ignored = new Error('This backend ignores the session.list scope')
-      answeredWithoutScope.add(ignored)
-      throw ignored
-    }
-    // A list of open sessions must never pass for the history.
-    if (answer.scope !== 'stored') throw new Error('Session list did not return stored sessions')
     // Pages are built one by one, so a conversation can come back on a later page.
     for (const row of answer.sessions) if (row?.id != null && !byId.has(row.id)) byId.set(row.id, row)
     cursor = answer.next_cursor
-    if (!cursor) break
-  }
-  return { sessions: [...byId.values()], scope: 'stored' }
+    pages += 1
+  } while (cursor && pages < MAX_SESSION_PAGES && byId.size < SESSIONS_LIMIT)
+  return { sessions: [...byId.values()], scope: 'stored', open: await open, asked, cursor, pages }
 }
 
 async function fetchSessionList(route) {
@@ -720,12 +760,152 @@ async function fetchSessionList(route) {
   }
 }
 
+// ── Every chat in the Timeline ──
+// The gateway's list alone is not every chat: empty automatic runs use places in its 500 rows,
+// and a canonical gateway leaves out chats that it did not adopt (messaging, API). So the
+// Timeline adds what "All agents" reads for this one profile (fetchAgentRecent). That read is
+// kept for a minute. It is read again when a chat left the gateway's list (archived or deleted
+// elsewhere), and after a change in this window. When it cannot give every chat (no server half,
+// another machine in focus), the further pages of a canonical list are read, also once a minute.
+const SAVED_CHATS_MS = 60 * 1000
+// route key -> { at, value, older, answer, further, ids }
+const savedChats = new Map()
+
+const hasMessages = row => (row?.message_count ?? 0) > 0
+
+function askSavedChats(route, before) {
+  // Until the answer is there, the last one counts.
+  const entry = { at: Date.now(), value: before?.value, older: before?.older }
+  entry.answer = fetchAgentRecent(route, host, { rest: pluginRest, ownerNow: focusedOwner }).then(value => { entry.value = value })
+  savedChats.set(routeKey(route), entry)
+  return entry
+}
+
+/** The stored pages after the first 500 rows, until 500 chats with messages, 10 pages in all, or the end. */
+async function readFurtherPages(route, { sessions, asked, cursor, pages }) {
+  const further = []
+  let chats = sessions.filter(hasMessages).length
+  while (cursor && pages < MAX_SESSION_PAGES && chats < SESSIONS_LIMIT) {
+    const answer = await readStoredPage(route, asked, SESSION_PAGE_LIMIT, cursor)
+    further.push(...answer.sessions)
+    chats += answer.sessions.filter(hasMessages).length
+    cursor = answer.next_cursor
+    pages += 1
+  }
+  return { sessions: further, cursor }
+}
+
+/** Every id that names the chat of this row, in either answer. */
+function chatIds(row) {
+  const lineage = Array.isArray(row._lineage_ids) ? row._lineage_ids : []
+  return [row.id, row.session_id, row.resolved_id, row._lineage_root_id, ...lineage].map(text).filter(Boolean)
+}
+
+// A chat that was compacted or reset has more than one id. A row, and the tags, pin, colour and unread
+// mark of its chat, keep the id that the view gives. A shared gateway lists the chat by the first id.
+// Two rules. A check that can only REFUSE (is the chat at work, is it in focus) asks for every id that
+// this window ever saw with the chat (idsOfChat): a chat at work must be found under each of its ids.
+// A step that CHANGES or removes something asks only for the ids in the row that was drawn last (ownIds):
+// Hermes can later list one chat as two, and then the older ids name another chat.
+const knownChatIds = new Map() // rowKey -> every id of that chat, for a chat that has more than one
+const rowChatIds = new Map() // rowKey -> the ids in the row that was drawn last under that id
+
+/** Each row notes its chat when it is drawn, so a chat that a user can click or tick is known. */
+function noteChatIds(session, route) {
+  rowChatIds.set(rowKey(route, session.id), [...new Set(chatIds(session))])
+  const known = idsOfChat(session.id, route)
+  const ids = chatIds(session)
+  if (ids.every(id => known.includes(id))) return
+  const all = [...new Set([...ids, ...ids.flatMap(id => idsOfChat(id, route))])]
+  for (const id of all) knownChatIds.set(rowKey(route, id), all)
+}
+
+function idsOfChat(sessionId, route) {
+  return knownChatIds.get(rowKey(route, sessionId)) ?? [sessionId]
+}
+
+function ownIds(sessionId, route) {
+  return rowChatIds.get(rowKey(route, sessionId)) ?? [sessionId]
+}
+
+const sameChat = (one, other, route) => ownIds(one, route).includes(other) || ownIds(other, route).includes(one)
+
+/**
+ * One row for each chat. A chat that the gateway lists keeps the gateway's row and id, because the row actions,
+ * tags and pins go by that id. A chat that only state.db shows is added.
+ */
+function mergeChats(route, list, saved, older) {
+  const canonical = list.scope === 'stored'
+  const seen = new Set()
+  const once = rows => rows.filter(row => row?.id != null && !seen.has(row.id) && seen.add(row.id)).map(row => ({ ...row }))
+  const open = once(list.open ?? [])
+  const history = once([...list.sessions, ...(older?.sessions ?? [])])
+  const rows = [...open, ...history]
+  const untimed = !history.some(activityOf)
+  const byId = new Map()
+  const name = row => { for (const id of chatIds(row)) if (!byId.has(id)) byId.set(id, row) }
+  rows.forEach(name)
+  for (const session of saved?.sessions ?? []) {
+    if (session?.id == null || recentOwnerOf(session, route.connectionId) !== route.connectionId) continue
+    const ids = chatIds(session)
+    const known = ids.map(id => byId.get(id)).find(Boolean)
+    if (known) {
+      if (!activityOf(known) && activityOf(session)) known.last_active = activityOf(session)
+      if (!hasMessages(known) && hasMessages(session)) known.message_count = session.message_count
+      if (session._lineage_ids && !known._lineage_ids) known._lineage_ids = session._lineage_ids
+      continue
+    }
+    if (!keepRecentRow(session) || ids.some(id => justDeleted(rowKey(route, id)))) continue
+    // After a compaction or a reset, a canonical gateway still calls its chat by the first id, which is then
+    // `chat_id`. In a messaging chat `chat_id` is the platform's own id, so the lineage must hold it.
+    const first = text(session.chat_id)
+    const row = canonical && session._lineage_ids?.includes(first) ? { ...session, id: first } : session
+    rows.push(row)
+    for (const id of ids) byId.set(id, row)
+  }
+  // A list without times is newest activity first. Beside rows that have a time, each row needs one: it was
+  // active no earlier than the row after it.
+  if (untimed && rows.some(activityOf)) {
+    let newest = 0
+    for (const row of history.reverse()) {
+      if (!activityOf(row)) row.last_active = Math.max(newest, Number(row.started_at) || 0)
+      newest = Math.max(newest, activityOf(row))
+    }
+  }
+  return rows
+}
+
+/** The Timeline's data: { sessions, complete }. `complete` false: a chat can be missing. Unset: go by the row count. */
+async function fetchTimeline(route) {
+  let kept = savedChats.get(routeKey(route))
+  if (!(Date.now() - kept?.at < SAVED_CHATS_MS)) kept = askSavedChats(route, kept)
+  const list = await fetchSessionList(route)
+  const ids = new Set([...(list.open ?? []), ...list.sessions].filter(hasMessages).map(row => row.id))
+  // Not the old answer here, also not for a moment: it holds the chat that left.
+  if (kept.ids && [...kept.ids].some(id => !ids.has(id))) kept = askSavedChats(route)
+  kept.ids = ids
+  await inTime(kept.answer)
+  const covered = Boolean(kept.value?.covered)
+  if (kept.value && !covered && list.cursor) {
+    // After a failed read the old pages do not count: they can hold a chat that is gone.
+    kept.further ??= readFurtherPages(route, list).then(older => { kept.older = older }, () => { kept.older = undefined })
+    await inTime(kept.further)
+  }
+  // Old further pages count only while the list still has more: else a chat that left would stay for good.
+  const older = covered || !list.cursor ? null : kept.older
+  const openCut = list.open?.length >= SESSION_PAGE_LIMIT
+  return {
+    sessions: mergeChats(route, list, kept.value, older),
+    complete: covered ? !kept.value.full : openCut ? false : list.scope === 'stored' ? !(older ?? list).cursor : undefined
+  }
+}
+
 // One definition for the Timeline's session list, shared by the Timeline and the
 // prefetch that warms it when the Navigator opens (same key, same fetch).
 function sessionListQuery(route) {
   return {
     queryKey: queryKey('sessions', route),
-    queryFn: () => fetchSessionList(route),
+    queryFn: () => fetchTimeline(route),
     enabled: Boolean(route),
     refetchInterval: 15000,
     staleTime: 5000
@@ -785,10 +965,13 @@ const ALL_RECENT_EVENT_GAP_MS = 10 * 1000
 // Sources the official recents leave out (workers, tool runs, one-shot runs, cron).
 const ALL_RECENT_HIDDEN_SOURCES = new Set(['kanban', 'tool', 'oneshot', 'cron'])
 const ALL_RECENT_UNSUPPORTED = 'all_recent_unsupported'
-// The bound on the reads for one agent each: at most this many agents for one read of the list, the agent
-// in focus included. Such an answer is used again for 5 minutes, unless you press Refresh or change a chat there.
-const RECENT_AGENTS_MAX = 10
+// Every agent of a machine with a full page is read by itself, at most this many at one moment. Such an answer
+// is used again for 5 minutes, unless you press Refresh or change a chat there.
+const RECENT_AGENTS_AT_ONCE = 9
 const RECENT_AGENT_MS = 5 * 60 * 1000
+// The server half of another agent costs more than a read: Hermes starts one process for it (about 90 MB)
+// and keeps it. So the list asks it for at most this many agents beside the one in focus.
+const RECENT_HALVES_MAX = 9
 // The list waits this long for them. A later answer shows with the next read.
 const RECENT_AGENT_WAIT_MS = 5 * 1000
 
@@ -884,20 +1067,57 @@ async function fetchAgentRecent(route, transportHost, { rest, ownerNow }) {
 
 // route key -> { at, answer }: the last fetchAgentRecent of each agent.
 const agentRecent = new Map()
+const recentHalves = new Set() // the route keys of the other agents whose server half was asked
+const recentQueue = []
+let recentRunning = 0
 
-function agentRecentOnce(route, transportHost, server) {
-  const key = routeKey(route)
-  if (!(Date.now() - agentRecent.get(key)?.at < RECENT_AGENT_MS)) {
-    agentRecent.set(key, { at: Date.now(), answer: fetchAgentRecent(route, transportHost, server) })
+/** Runs `job` when fewer than RECENT_AGENTS_AT_ONCE others run. */
+async function inTurn(job) {
+  if (recentRunning < RECENT_AGENTS_AT_ONCE) recentRunning += 1
+  else await new Promise(resolve => recentQueue.push(resolve))
+  try {
+    return await job()
+  } finally {
+    // The place goes to the next one that waits.
+    if (recentQueue.length) recentQueue.shift()()
+    else recentRunning -= 1
   }
-  const { answer } = agentRecent.get(key)
+}
+
+/** Resolves when `answer` does, or after RECENT_AGENT_WAIT_MS with `late`. `answer` must not reject. */
+function inTime(answer, late) {
   return new Promise(resolve => {
-    const timer = setTimeout(() => resolve({ sessions: [], covered: false, full: false }), RECENT_AGENT_WAIT_MS)
+    const timer = setTimeout(() => resolve(late), RECENT_AGENT_WAIT_MS)
     void answer.then(value => {
       clearTimeout(timer)
       resolve(value)
     })
   })
+}
+
+const NOT_READ = { sessions: [], covered: false, full: false }
+
+/** fetchAgentRecent, but the server half of another agent is asked only within RECENT_HALVES_MAX. */
+function fetchAgentWithinLimit(route, transportHost, { rest, ownerNow }) {
+  const key = routeKey(route)
+  const limited = async path => {
+    const focused = machineOf(ownerNow()) === route.connectionId && text(ownerNow()?.profile) === route.profile
+    if (!focused && !recentHalves.has(key) && recentHalves.size >= RECENT_HALVES_MAX) throw new Error('the limit of server halves')
+    if (!focused) recentHalves.add(key)
+    return rest(path)
+  }
+  return fetchAgentRecent(route, transportHost, { rest: typeof rest === 'function' ? limited : null, ownerNow })
+}
+
+function agentRecentOnce(route, transportHost, server) {
+  const key = routeKey(route)
+  if (!(Date.now() - agentRecent.get(key)?.at < RECENT_AGENT_MS)) {
+    const entry = { at: Date.now() }
+    agentRecent.set(key, entry)
+    // After a Refresh, a read that still waits for its turn is not needed.
+    entry.answer = inTurn(() => (agentRecent.get(key) === entry ? fetchAgentWithinLimit(route, transportHost, server) : NOT_READ))
+  }
+  return inTime(agentRecent.get(key).answer, NOT_READ)
 }
 
 // The chats this window deleted (row key -> time). Desktop shares equal reads in flight, so a
@@ -907,7 +1127,7 @@ const DELETED_ROW_MS = 60 * 1000
 const deletedRows = new Map()
 
 function noteDeleted(sessionIds, route) {
-  for (const id of sessionIds) deletedRows.set(rowKey(route, id), Date.now())
+  for (const id of sessionIds.flatMap(id => ownIds(id, route))) deletedRows.set(rowKey(route, id), Date.now())
 }
 
 function justDeleted(key) {
@@ -938,7 +1158,7 @@ async function fetchAllRecent(routes, transportHost = host, server = { rest: plu
   // A machine whose page is not full gave every chat, so its agents are not asked one by one.
   const fullMachines = sources.filter((_, index) => settled[index].status === 'fulfilled' && !wholePage(settled[index].value))
   const toAsk = agents.filter(route => fullMachines.some(m => m.connectionId === route.connectionId) && !isFocused(route))
-  const asked = await Promise.all(toAsk.slice(0, RECENT_AGENTS_MAX - 1).map(async route => ({ route, ...(await agentRecentOnce(route, transportHost, server)) })))
+  const asked = await Promise.all(toAsk.map(async route => ({ route, ...(await agentRecentOnce(route, transportHost, server)) })))
   const covers = route => isFocused(route) || asked.some(answer => answer.covered && routeKey(answer.route) === routeKey(route))
   const rows = []
   const errors = []
@@ -988,9 +1208,14 @@ async function fetchAllRecent(routes, transportHost = host, server = { rest: plu
 // suffix icons (needs you, quiet, subagents with count, background processes).
 // Never dials idle agents; degrades gracefully if an older backend lacks one RPC.
 const LIVE_ACTIVITY_POLL_MS = 10 * 1000
+// An older answer is not shown: the query keeps the last good one while the poll fails or hangs.
+const LIVE_STALE_MS = 30 * 1000
 // Matches Desktop's SESSION_WATCHDOG_TIMEOUT_MS (5 minutes of silence on a working turn).
 const QUIET_TURN_MS = 5 * 60 * 1000
 const LIVE_ACTIVITY_PREFIX = [ID, 'live-activity']
+// The size of the hot-cache flame: more than 50 minutes left, 10 to 50, less than 10.
+const FLAME_TALL_MS = 50 * 60 * 1000
+const FLAME_EMBER_MS = 10 * 60 * 1000
 
 // Prompt-cache warmth comes from gateway EVENTS, never from an RPC. The `session.usage` RPC also
 // refreshes the Nous account (one portal request per call), so the poll must not send it. The
@@ -1019,11 +1244,67 @@ function resetCacheWarmth() {
   cacheWarmByRuntimeId.clear()
 }
 
+// How the last turn of a chat ended, from the same events. Desktop hears the turns of each chat that it
+// opened, in focus or not, and of no other chat. For a chat that was not heard, nothing is claimed.
+const TURN_EVENT_TYPES = ['message.start', 'message.complete']
+// runtime session id -> { end, machine, profile, settled, messages }. In memory only. One record for each id:
+// on a shared gateway the runtime id is the stored id, so a copy of a chat in another profile has the same one.
+const lastTurns = new Map()
+
+/** 'done' | 'stopped' | 'failed', or null for an end that is none of these. */
+function turnEnd(payload) {
+  if (payload.status === 'error') return 'failed'
+  // `failure_reason` and `unsaved`: the reply is there, but Hermes could not keep it.
+  if (payload.status === 'complete') return payload.failure_reason || payload.unsaved ? null : 'done'
+  // `interrupted` is not always a stop by the user. `paused`: a program stops the turn and continues it.
+  // `warning`: a shared gateway says that its own restart or shutdown ended the turn.
+  if (payload.status === 'interrupted') return payload.paused || payload.warning ? null : 'stopped'
+  return null
+}
+
+function recordLastTurn(event) {
+  const runtimeId = text(event?.session_id)
+  if (!runtimeId) return
+  if (event.type === 'message.start') lastTurns.delete(runtimeId)
+  // Without a status it is not the end of a turn: for example, a queued message that was withdrawn.
+  if (event.type !== 'message.complete' || !text(event.payload?.status)) return
+  lastTurns.delete(runtimeId) // re-insert: the Map's order is the eviction order
+  const end = turnEnd(event.payload)
+  const machine = eventMachine(event)
+  const profile = text(event.profile) // Desktop puts it on each event
+  if (end && profile && machine !== null) lastTurns.set(runtimeId, { end, machine, profile, settled: false, messages: null })
+  while (lastTurns.size > CACHE_WARM_MAX_ENTRIES) lastTurns.delete(lastTurns.keys().next().value)
+}
+
+function resetLastTurns() {
+  lastTurns.clear()
+}
+
+/** The end of the last turn for one row of `session.active_list`, or null. */
+function lastTurnOf(item, route) {
+  const runtimeId = text(item?.id)
+  const turn = lastTurns.get(runtimeId)
+  // A shared gateway names the agent as Hermes does (`targetProfile`), another one as Desktop does (`profile`).
+  if (!turn || turn.machine !== routeMachine(route) || ![route.targetProfile, route.profile].includes(turn.profile)) return null
+  const idle = (text(item.status).toLowerCase() || 'idle') === 'idle'
+  const messages = item.message_count ?? null
+  if (!turn.settled) {
+    // The poll can see the last moments of the turn that just ended, so the first idle answer is the base.
+    if (idle) Object.assign(turn, { settled: true, messages })
+  } else if (!idle || messages !== turn.messages) {
+    lastTurns.delete(runtimeId) // a later turn that Desktop did not hear
+    return null
+  }
+  return turn.end
+}
+
 function toEpochMs(raw) {
   const value = Number(raw)
   if (!Number.isFinite(value) || value <= 0) return 0
   return value > 1e12 ? value : value * 1000
 }
+
+const flameSize = msLeft => (msLeft > FLAME_TALL_MS ? 'tall' : msLeft >= FLAME_EMBER_MS ? 'medium' : msLeft > 0 ? 'ember' : null)
 
 function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(), route = null, extras = {}) {
   const byStoredId = Object.create(null)
@@ -1041,6 +1322,9 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
         cacheWarmUntilMs: 0,
         hotCache: false,
         hotCacheMinutes: 0,
+        flame: null,
+        lastTurn: null,
+        mainRead: extras?.activeAvailable !== false, // was the state of the main chat read?
         inMemory: false,
         title: ''
       }
@@ -1056,8 +1340,11 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
     const waiting = status === 'waiting'
     const working = status === 'working' || status === 'starting' || status === 'streaming'
     const lastActiveMs = toEpochMs(item.last_active ?? item.started_at)
-    const quiet = status === 'working' && lastActiveMs > 0 && nowMs - lastActiveMs >= QUIET_TURN_MS
-    const quietMinutes = quiet ? Math.max(1, Math.floor((nowMs - lastActiveMs) / 60000)) : 0
+    // Off: `last_active` is not the time of the last output (on a shared gateway it is the start of the
+    // chat), so every working chat older than 5 minutes read as silent. Turn this on again only with a
+    // real time of the last output.
+    const quiet = false
+    const quietMinutes = 0
 
     const entry = ensure(storedId)
     entry.inMemory = true
@@ -1108,10 +1395,13 @@ function summarizeLiveActivity(activeSessions, rosterSessions, nowMs = Date.now(
           entry.cacheWarmUntilMs = warmUntilMs
           entry.hotCache = true
           entry.hotCacheMinutes = Math.max(1, Math.ceil((warmUntilMs - nowMs) / 60000))
+          entry.flame = flameSize(warmUntilMs - nowMs)
         }
       }
     }
   }
+
+  for (const [storedId, end] of Object.entries(extras?.lastTurnByStoredId || {})) ensure(storedId).lastTurn = end
 
   const rawAgents = extras?.statusSnapshot && typeof extras.statusSnapshot === 'object'
     ? extras.statusSnapshot.active_agents
@@ -1196,8 +1486,12 @@ async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()
 
   // Prompt-cache warmth: read what the events recorded for this route's live sessions. No RPC.
   const usageByStoredId = Object.create(null)
+  const lastTurnByStoredId = Object.create(null)
   for (const item of activeSessions) {
     const runtimeId = text(item?.id)
+    const end = lastTurnOf(item, normalized)
+    // A mark says that nothing happens now. Without the roster, subagents can still work.
+    if (end && rosterAvailable) lastTurnByStoredId[text(item.session_key) || runtimeId] = end
     if (!runtimeId || !cacheWarmByRuntimeId.has(runtimeId)) continue
     const storedId = text(item.session_key) || runtimeId
     const warmUntil = cacheWarmByRuntimeId.get(runtimeId)
@@ -1206,7 +1500,7 @@ async function fetchLiveActivity(route, transportHost = host, nowMs = Date.now()
   }
 
   return {
-    ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized, { usageByStoredId, statusSnapshot }),
+    ...summarizeLiveActivity(activeSessions, rosterSessions, nowMs, normalized, { usageByStoredId, lastTurnByStoredId, statusSnapshot, activeAvailable }),
     activeAvailable,
     rosterAvailable,
     statusAvailable
@@ -1225,11 +1519,20 @@ function liveActivityQuery(route, transportHost = host) {
   }
 }
 
-function liveStatusForRow(liveActivity, route, sessionId) {
-  const id = text(sessionId)
-  if (!id || !liveActivity?.byStoredId || !liveActivity.route || !route) return null
+/** `session`: a row, or one id. A shared gateway names the turn by the first id of a chat and its subagents by the newest. */
+function liveStatusForRow(liveActivity, route, session) {
+  if (!session || !liveActivity?.byStoredId || !liveActivity.route || !route) return null
   if (routeKey(route) !== routeKey(liveActivity.route)) return null
-  return liveActivity.byStoredId[id] || null
+  const ids = typeof session === 'object' ? new Set(chatIds(session)) : [text(session)]
+  const found = [...ids].map(id => liveActivity.byStoredId[id]).filter(Boolean)
+  if (found.length < 2) return found[0] || null
+  const sum = field => found.reduce((total, entry) => total + entry[field], 0)
+  return {
+    ...(found.find(entry => entry.inMemory) ?? found[0]),
+    subagents: sum('subagents'),
+    background: sum('background'),
+    tasks: found.flatMap(entry => entry.tasks)
+  }
 }
 
 function formatListTooltip(prefix, items) {
@@ -1382,6 +1685,7 @@ function focusedOwner() {
 }
 
 function invalidateRoute(route) {
+  savedChats.delete(routeKey(route)) // before the Timeline reads again
   queryClient.invalidateQueries({ queryKey: queryKey('sessions', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('projects-tree', route) })
   queryClient.invalidateQueries({ queryKey: queryKey('projects-list', route) })
@@ -1708,6 +2012,8 @@ function setPluginContext(ctx) {
   pluginRest = typeof ctx?.rest === 'function' ? (path, opts) => ctx.rest(path, opts) : null
   resetDecisionSource() // a new load reads /health again
   agentRecent.clear()
+  recentHalves.clear()
+  savedChats.clear()
 }
 
 function setPluginStorage(storage) {
@@ -1741,6 +2047,17 @@ function windowConnectionId() {
   } catch {
     return ''
   }
+}
+
+const routeMachine = route => (isLegacyRoute(route) ? windowConnectionId() : route.connectionId)
+
+/** The machine that sent an event, or null when nobody can say. */
+function eventMachine(event) {
+  const tagged = text(event?.connectionId)
+  if (tagged) return tagged
+  // No tag: Desktop's first connection. That is the window's machine only while the window shows no other one.
+  const shown = windowConnectionId()
+  return shown && shown !== 'local' ? null : shown
 }
 
 // Is this route on the machine the Desktop window is connected to? Desktop keeps one
@@ -1891,6 +2208,7 @@ async function toggleSessionPin(sessionId, currentlyPinned, route) {
     pendingPinOverrides.set(rowKey(route, sessionId), { pinned: nextVal, at: Date.now() })
     knownServerPins.set(rowKey(route, sessionId), nextVal)
     host.sessions.pin(sessionId, nextVal)
+    savedChats.delete(routeKey(route)) // it holds the old pin for longer than the override
     void queryClient?.invalidateQueries?.({ queryKey: ALL_RECENT_KEY })
   }
   bumpPinsRevision()
@@ -1911,7 +2229,7 @@ async function toggleSessionUnread(sessionId, currentlyUnread, route) {
 // unread), so a tag with no chat leaves the tag bar (preview.8; v1 kept them for ever). Desktop's
 // own pin and colour stores are Desktop's to clean. Archive keeps them: an archived chat comes back.
 function forgetSessionMarks(sessionIds, route) {
-  const gone = new Set((sessionIds || []).filter(Boolean))
+  const gone = new Set((sessionIds || []).filter(Boolean).flatMap(id => ownIds(id, route)))
   if (!gone.size || !storageKey('pins', route)) return
   // The chat is deleted at this point, so a failure here must not read as a failed Delete.
   saveMark(() => {
@@ -2745,18 +3063,38 @@ async function openSessionSafely(route, sessionId, intent = 'in-place') {
 // A stored session (what the Navigator lists) has no runtime id until it is
 // loaded, and the gateway's per-session calls (session.title, session.history)
 // only accept runtime ids; sent a stored id they answer "session not found".
-// withStoredSession borrows the live handle when the session is already open,
-// and otherwise resumes it for the duration of `fn` and closes it again. Resuming
+// withStoredSession resumes it for the duration of `fn` and closes it again. Resuming
 // a session that is already live returns the SAME runtime id, and `session.close`
 // ends it for every client. So it closes only a runtime that nobody else uses.
 // The close is necessary: while Desktop is connected the gateway keeps the runtime,
 // and then refuses to delete the chat ("cannot delete an active session").
-async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
+//
+// A standalone gateway lists the open chats of every profile that it serves, and two profiles can have a chat
+// with the same id (a "double"). Hermes keeps the live YOLO, the approvals, the prompts that wait and more by that id
+// only, and each close clears them for the id. So nothing is opened or closed beside the double: ownRuntime asks whose
+// chat is open, and a chat of another profile is a refusal.
+// `oneSetting`: for a change that Hermes keeps by the chat id only. Then a double is refused also when both are open.
+async function withStoredSession(route, storedId, fn, options) {
+  // Desktop can close the connection of another agent between two calls, and its open chats go with it.
+  const letGo = !isLegacyRoute(route) && typeof host.retainProfile === 'function'
+    ? await host.retainProfile(normalizeRoute(route), { spawnPriority: 'foreground' })
+    : null
+  try {
+    return await borrowSession(route, storedId, fn, options)
+  } finally {
+    letGo?.()
+  }
+}
+
+async function borrowSession(route, storedId, fn, { fresh = true, oneSetting = false, what = 'changed' } = {}) {
   const active = await requestForRoute(route, 'session.active_list', {}, host, undefined, { fresh })
-  const open = (active?.sessions || []).find(row => row?.session_key === storedId)
-  if (open?.id) {
+  const before = active?.sessions || []
+  const runtimes = before.filter(row => row?.session_key === storedId).map(row => text(row.id)).filter(Boolean)
+  if (runtimes.length) {
+    const own = oneSetting && runtimes.length > 1 ? null : await ownRuntime(route, storedId, runtimes)
+    if (!own) throw oneSetting ? new Error(SETTING_IS_SHARED) : openInAnotherProfile(what)
     try {
-      return await fn(open.id)
+      return await fn(own)
     } catch (error) {
       // On a shared (canonical) backend a chat can be live in another window although this window
       // never resumed it. The refusal changed nothing: resume the chat and ask once more.
@@ -2767,12 +3105,13 @@ async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
   const resumed = await requestForRoute(route, 'session.resume', { session_id: storedId, lazy: true })
   const runtimeId = resumed?.session_id
   if (!runtimeId) throw new Error('Could not open the session')
+  // A chat that was live before the resume belongs to another client, also when it is open under another of its ids.
+  const opened = !before.some(row => row?.id === runtimeId)
   try {
     return await fn(runtimeId)
   } finally {
     try {
-      // A chat that was live before the resume belongs to another client.
-      if (!open?.id && await onlyNavigatorUses(route, storedId, runtimeId)) {
+      if (opened && await onlyNavigatorUses(route, storedId, runtimeId)) {
         await requestForRoute(route, 'session.close', { session_id: runtimeId })
       }
     } catch {
@@ -2781,6 +3120,48 @@ async function withStoredSession(route, storedId, fn, { fresh = true } = {}) {
     }
   }
 }
+
+/** Which one of `runtimes`, the open chats with this stored id, belongs to the agent of the route? Null: none. */
+async function ownRuntime(route, storedId, runtimes) {
+  // A shared gateway lists one profile, and there the runtime id is the stored id.
+  if (runtimes.includes(storedId)) return storedId
+  const homes = await homesOf(route, runtimes)
+  if (homes) return runtimes[homes.open.indexOf(homes.own)] ?? null
+  // This Hermes does not say it. Only a resume compares the profile then. Beside a double it opens a second chat:
+  // our stored YOLO is on for both until the close, and the close clears the live state of both.
+  const runtimeId = (await requestForRoute(route, 'session.resume', { session_id: storedId, lazy: true }))?.session_id
+  if (!runtimeId) throw new Error('Could not open the session')
+  if (runtimes.includes(runtimeId)) return runtimeId
+  await requestForRoute(route, 'session.close', { session_id: runtimeId }).catch(() => { throw new Error(LEFT_OPEN) })
+  return null
+}
+
+/**
+ * The home folder of the agent of the route, and of the profile of each open chat, as Hermes itself writes them. These
+ * requests only read. Null when Hermes does not say it: up to 0.21.5, `session.status` gives the home of the gateway for
+ * each chat. No answer names the version, but `session.archive` came with the same release: with no id it changes
+ * nothing, and a Hermes that has it asks for the `session_id`.
+ */
+async function homesOf(route, runtimes) {
+  const [says, own, ...open] = await Promise.all([
+    requestForRoute(route, 'session.archive', {}).then(() => false, error => /session_id/.test(error?.message)),
+    requestForRoute(route, 'config.get', { key: 'profile' }).then(answer => text(answer?.display)),
+    ...runtimes.map(id => requestForRoute(route, 'session.status', { session_id: id }).then(answer => text(/^Path: (.*)$/m.exec(answer?.output)?.[1])))
+  ]).catch(() => [])
+  return says && own && open.every(Boolean) ? { own, open } : null
+}
+
+/** The open chat of the row, for a change that Hermes makes to each open chat with the id; '' when none is open. */
+async function onlyOwnRuntime(route, storedId, runtimes, what) {
+  if (!runtimes.length) return ''
+  const own = runtimes.length === 1 && await ownRuntime(route, storedId, runtimes)
+  if (!own) throw openInAnotherProfile(what)
+  return own
+}
+
+const SETTING_IS_SHARED = 'A chat with this id is open in another profile of this Hermes, and Hermes keeps one setting for both. Nothing was changed. Close that chat first.'
+const LEFT_OPEN = 'This was not done. A chat with this id is open in another profile of this Hermes, and Navigator could not close the chat that it opened beside it. If YOLO is on for one of them, Hermes can run commands without asking in both. Close both chats.'
+const openInAnotherProfile = what => new Error(`This chat was not ${what}: a chat with the same id is open in another profile of this Hermes. Close that chat first.`)
 
 // Did nobody else open the chat since Navigator resumed it? The gateway sets
 // `last_active` on each attach and each prompt, but not on a title, history or
@@ -2794,13 +3175,39 @@ async function onlyNavigatorUses(route, storedId, runtimeId) {
     (text(row.status).toLowerCase() || 'idle') === 'idle' &&
     Number.isFinite(row.last_active) &&
     row.last_active === row.started_at &&
-    readAtom(host.state.focusedStoredSessionId) !== storedId
+    !idsOfChat(storedId, route).includes(readAtom(host.state.focusedStoredSessionId))
+}
+
+// Sends an edit under the id of the row. A shared (canonical) backend takes an edit of a chat only
+// under the id that it uses itself, and Desktop refuses each other one before it sends it (see
+// needsResume). Then the chat is opened, and the edit goes under the id that Hermes gives.
+async function sendForChat(route, sessionId, send) {
+  try {
+    return await send(sessionId)
+  } catch (error) {
+    if (!needsResume(error)) throw error
+    return withStoredSession(route, sessionId, send, { fresh: false })
+  }
+}
+
+// What Hermes refuses on purpose, in words. An error that is not here keeps its own text.
+const REFUSALS = {
+  session_busy: 'This chat is at work now. Try again when it finishes.',
+  session_read_only: 'Hermes keeps this chat as read-only history, so it cannot be renamed, branched or moved. That is usual for messaging, API and scheduled chats.',
+  runtime_coordination_required: 'Hermes runs this chat for another place, for example a messaging app, so this is not possible from here.',
+  unknown_execution: 'Hermes does not know how the last turn of this chat ended. Open the chat and settle that turn, then try again.',
+  session_has_children: 'Other stored chats belong to this one, for example those of its subagents, so Hermes does not delete it.'
+}
+
+function plainError(error) {
+  const code = text(error?.data?.reason) || text(error?.message)
+  return Object.hasOwn(REFUSALS, code) ? new Error(REFUSALS[code], { cause: error }) : error
 }
 
 async function renameSession(session, route, title) {
   clearRouteCatalogCache()
   const result = await withStoredSession(route, session.id, runtimeId =>
-    requestForRoute(route, 'session.title', { session_id: runtimeId, title })
+    requestForRoute(route, 'session.title', { session_id: runtimeId, title }), { what: 'renamed' }
   )
   invalidateRoute(route)
   return result
@@ -2810,14 +3217,14 @@ function fetchSessionMessages(session, route) {
   return withStoredSession(route, session.id, async runtimeId => {
     const history = await requestForRoute(route, 'session.history', { session_id: runtimeId })
     return history?.messages || []
-  })
+  }, { what: 'exported' })
 }
 
 async function branchSession(session, route) {
   host.notify({ kind: 'info', message: 'Branching session…' })
   try {
     // branch_stored copies the transcript on the backend; it takes the stored id as parent_session_id.
-    const result = await mutateForRoute(route, 'session.branch_stored', { parent_session_id: session.id })
+    const result = await sendForChat(route, session.id, id => mutateForRoute(route, 'session.branch_stored', { parent_session_id: id }))
     const newId = result?.stored_session_id
     if (!newId) throw new Error('Branch did not return a session id')
     invalidateRoute(route)
@@ -2825,7 +3232,7 @@ async function branchSession(session, route) {
     host.notify({ kind: 'success', message: 'Branched to new session' })
     return newId
   } catch (err) {
-    host.notifyError?.(err, 'Failed to branch session')
+    host.notifyError?.(plainError(err), 'Failed to branch session')
     return null
   }
 }
@@ -2856,8 +3263,15 @@ async function exportSession(session, route) {
     URL.revokeObjectURL(downloadUrl)
     host.notify({ kind: 'success', message: 'Session exported successfully' })
   } catch (err) {
-    host.notifyError?.(err, 'Failed to export session')
+    host.notifyError?.(plainError(err), 'Failed to export session')
   }
+}
+
+// The one move path, for the row menu and for the bulk action. A standalone gateway also moves the open chat
+// with this id, of whichever profile it is.
+async function moveStoredSession(sessionId, route, cwd, { open }) {
+  await onlyOwnRuntime(route, sessionId, open.get(sessionId) || [], 'moved')
+  await sendForChat(route, sessionId, id => requestForRoute(route, 'session.workspace.move', { session_key: id, cwd }))
 }
 
 async function moveSessionToProject(sessionId, project, route) {
@@ -2867,11 +3281,12 @@ async function moveSessionToProject(sessionId, project, route) {
     return
   }
   try {
-    await mutateForRoute(route, 'session.workspace.move', { session_key: sessionId, cwd: targetCwd })
+    clearRouteCatalogCache()
+    await moveStoredSession(sessionId, route, targetCwd, await readRoster(route))
     invalidateRoute(route)
     host.notify({ kind: 'success', message: `Moved to ${project.label || project.name || project.id}` })
   } catch (err) {
-    host.notifyError?.(err, 'Failed to move session to project')
+    host.notifyError?.(plainError(err), 'Failed to move session to project')
   }
 }
 
@@ -2888,19 +3303,58 @@ function needsResume(error) {
 // neither list. The stored id goes first, open chat or not: a resume and close would mark the chat
 // ended, and `hermes sessions prune` selects ended chats. It throws; callers report. The caller's
 // running check already resolved the route fresh.
-async function archiveStoredSession(sessionId, route) {
-  const archive = id => requestForRoute(route, 'session.archive', { session_id: id, archived: true })
-  try {
-    await archive(sessionId)
-  } catch (error) {
-    if (!needsResume(error)) throw error
-    await withStoredSession(route, sessionId, archive, { fresh: false })
-  }
+//
+// A chat that was reset has parts. A shared gateway takes the archive under the first id and flags that part:
+// this takes the chat out of its list of open chats. The other lists show the newest part, so that one needs
+// the flag too. Only a shared gateway answers with a revision. `listed`: one read for a whole batch.
+async function archiveStoredSession(sessionId, route, listed = listedChats(route)) {
+  let sent
+  const answer = await sendForChat(route, sessionId, id => {
+    sent = id
+    return requestForRoute(route, 'session.archive', { session_id: id, archived: true })
+  })
+  const shown = Number.isInteger(answer?.revision) ? await shownPart(sessionId, sent, route, await listed()) : sent
+  if (shown !== sent) await archivePart(shown, route)
+  // As after a Delete: a read that started before the Archive must not bring the chat back.
+  noteDeleted([sessionId, shown], route)
   // The sidebar's own Archive also unpins. A failure here must not report a failed archive.
   try {
     await toggleSessionPin(sessionId, true, route)
   } catch {
     // The chat is archived; only Navigator's own pin mark stays.
+  }
+}
+
+/** The list of this agent as Hermes gives it now, read when it is first asked for, and once. */
+function listedChats(route) {
+  let answer
+  return () => (answer ??= inTime(fetchAgentWithinLimit(route, host, { rest: pluginRest, ownerNow: focusedOwner }), NOT_READ))
+}
+
+/** The id under which the list shows the chat that Hermes calls `sent`; `sent` itself when no other part shows. */
+function shownPart(sessionId, sent, route, { sessions, covered, full }) {
+  const row = sessions.find(session => chatIds(session).includes(sent))
+  if (row) return text(row.id)
+  if (covered && !full) return sent
+  // The list can be cut. A row of All agents or Projects has the newest id, and a Timeline row has it last.
+  return sessionId === sent ? ownIds(sessionId, route).at(-1) : sessionId
+}
+
+// Desktop knows no revision for a part, so it refuses `session.archive` for it. A wrong revision changes
+// nothing, and the refusal of Hermes names the right one.
+async function archivePart(partId, route) {
+  const send = revision => requestForRoute(route, 'session.mutate', {
+    session_id: partId,
+    request_id: mutationId(),
+    expected_revision: revision,
+    operation: 'archive',
+    payload: { archived: true }
+  })
+  try {
+    await send(0)
+  } catch (error) {
+    if (!Number.isInteger(error?.data?.revision)) throw error
+    await send(error.data.revision)
   }
 }
 
@@ -2915,10 +3369,10 @@ async function archiveSession(sessionId, route) {
     await archiveStoredSession(sessionId, route)
     invalidateRoute(route)
     // A gone chat must not stay ticked: a later bulk action would count and send it (preview.8).
-    deselectSessions(route, [sessionId])
+    deselectSessions(route, idsOfChat(sessionId, route))
     host.notify({ kind: 'success', message: 'Session archived' })
   } catch (err) {
-    host.notifyError?.(err, 'Failed to archive session')
+    host.notifyError?.(plainError(err), 'Failed to archive session')
   }
 }
 
@@ -2927,23 +3381,52 @@ async function archiveSession(sessionId, route) {
 // is idle. So an idle chat is closed first, as the official sidebar does. `roster` must be a
 // fresh read: a close ends a running turn. It throws; callers report.
 async function deleteStoredSession(sessionId, route, roster) {
-  if (roster.busy.has(sessionId)) throw new Error('This chat is at work now, so it was not deleted.')
-  const runtimes = roster.open.get(sessionId) || []
-  const inFocus = focusedOnRoute(focusedOwner(), route, focusAtom.get(), sessionId)
+  const ids = idsOfChat(sessionId, route)
+  if (ids.some(id => roster.busy.has(id))) throw new Error('This chat is at work now, so it was not deleted.')
+  // Hermes deletes no chat whose id is open, in whichever profile. This comes before the window leaves the chat.
+  const own = await onlyOwnRuntime(route, sessionId, roster.open.get(sessionId) || [], 'deleted')
+  const others = ownIds(sessionId, route).filter(id => id !== sessionId).flatMap(id => roster.open.get(id) || [])
+  const inFocus = ids.some(id => focusedOnRoute(focusedOwner(), route, focusAtom.get(), id))
   // Leave the chat before its runtime goes, or the window opens it again under the Delete.
-  const left = inFocus && runtimes.length > 0
+  const left = inFocus && Boolean(own || others.length)
   if (left) host.navigate('/')
   try {
-    for (const runtimeId of runtimes) {
-      // A failed close shows in the answer to the delete.
-      await requestForRoute(route, 'session.close', { session_id: runtimeId }).catch(() => {})
+    // A failed close shows in the answer to the delete.
+    if (own) await requestForRoute(route, 'session.close', { session_id: own }).catch(() => {})
+    try {
+      await requestForRoute(route, 'session.delete', { session_id: sessionId })
+    } catch (error) {
+      if (!isUnknownDelete(error)) throw error
+      for (const runtimeId of others) {
+        await requestForRoute(route, 'session.close', { session_id: runtimeId }).catch(() => {})
+      }
+      await deleteOnSharedGateway(sessionId, route)
     }
-    await requestForRoute(route, 'session.delete', { session_id: sessionId })
   } catch (error) {
     if (left) await openSessionForRoute(route, sessionId).catch(() => {})
     throw error
   }
   if (inFocus && !left) host.navigate('/')
+}
+
+const mutationId = () => `navigator-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+
+const isUnknownDelete = error =>
+  error?.data?.reason === 'unknown_method' || String(error?.message ?? error ?? '').startsWith('unknown method: session.delete')
+
+// A shared (canonical) gateway has no `session.delete`. It deletes with `session.mutate`, only at the
+// revision that the resume gives, and all segments of the chat go. Hermes itself refuses it while a
+// turn runs or waits (`session_busy`), also a turn that started after Navigator's own check.
+async function deleteOnSharedGateway(sessionId, route) {
+  const chat = await requestForRoute(route, 'session.resume', { session_id: sessionId, omit_messages: true })
+  await requestForRoute(route, 'session.mutate', {
+    session_id: chat?.session_id,
+    request_id: mutationId(),
+    expected_revision: chat?.revision,
+    expected_generation: chat?.execution_generation,
+    operation: 'delete',
+    payload: {}
+  })
 }
 
 async function deleteSession(sessionId, route) {
@@ -2957,18 +3440,234 @@ async function deleteSession(sessionId, route) {
     await deleteStoredSession(sessionId, route, roster)
     noteDeleted([sessionId], route)
     invalidateRoute(route)
-    deselectSessions(route, [sessionId])
+    deselectSessions(route, idsOfChat(sessionId, route))
     forgetSessionMarks([sessionId], route)
     host.notify({ kind: 'success', message: 'Session deleted' })
   } catch (err) {
     // Possibly the chat is already gone (deleted elsewhere): read the lists again.
     invalidateRoute(route)
-    host.notifyError?.(err, 'Failed to delete session')
+    host.notifyError?.(plainError(err), 'Failed to delete session')
   }
 }
 
 async function openSessionInNewWindow(sessionId, route) {
   await openSessionSafely(route, sessionId, 'window')
+}
+
+// ── YOLO for one chat (the zap on a row) ─────────────────────────────────────
+// YOLO = Hermes runs the commands of that chat without an approval prompt. Same call as Desktop's
+// own toggle (lib/yolo-session.ts): `config.set {key: 'yolo', session_id: <RUNTIME id>, value}`.
+// SAFETY: without a session id a standalone gateway turns the prompts off for its whole process,
+// and `scope: 'global'` writes the config of the agent. So yoloParams is the only place that makes
+// this request: it refuses an empty id, never adds a scope, and always sends a plain on or off.
+//
+// The state on the row comes from two sources only: a click, and the `session.info` events that Desktop
+// receives anyway. No list row carries the flag, and nothing here polls for it.
+// OFF means "Hermes asks", so it needs proof: it shows only for YOLO_OFF_MS after a click read the real
+// state (readYoloOff). An event can make a chat ON, never OFF: a shared gateway sends none when another
+// client changes the flag, and after a restart its event does not know the stored flag. Everything that is
+// not known to be ON, and was not read just now, is "not read".
+const YOLO_MAX_ENTRIES = 1000
+const YOLO_OFF_MS = 10 * 1000
+const yoloFlags = new Map() // yoloKey -> { on, heard, readAt }; the order is the eviction order
+const yoloOpenAgents = new Set() // agents with `approvals.mode: off`: no chat of them asks
+const yoloUnsafeAgents = new Set() // agents on a Hermes that does not refuse a dead id
+const yoloPending = new Set()
+const yoloRevisionAtom = atom(0)
+let yoloHeard = 0
+
+const bumpYolo = () => yoloRevisionAtom.set(yoloRevisionAtom.get() + 1)
+
+function resetYolo() {
+  yoloFlags.clear()
+  yoloOpenAgents.clear()
+  yoloUnsafeAgents.clear()
+  yoloPending.clear()
+  bumpYolo()
+}
+
+// Refresh, or a new connection to a machine (`gateway.ready`; no tag: any machine): the state can have
+// changed where this Desktop did not listen.
+function forgetYolo(event) {
+  const machine = text(event?.connectionId)
+  for (const known of [yoloFlags, yoloOpenAgents, yoloUnsafeAgents]) {
+    for (const key of [...known.keys()]) if (!machine || key.startsWith(`${machine}\u0000`)) known.delete(key)
+  }
+  bumpYolo()
+}
+
+/** The agent as Hermes names it: the machine, and the profile on that machine. */
+function yoloAgentKey(route) {
+  const normalized = normalizeRoute(route)
+  if (!normalized) return ''
+  return `${routeMachine(normalized)}\u0000${normalized.targetProfile}`
+}
+
+// After a compaction or a reset, a shared gateway still calls its chat by the first id (see mergeChats). Only
+// that id starts with `local-`, and each view gives it, in the row or in the lineage.
+function yoloChatId(session) {
+  return (session && chatIds(session).find(id => id.startsWith('local-'))) || text(session?.id)
+}
+
+const yoloKey = (session, route) => `${yoloAgentKey(route)}\u0000${yoloChatId(session)}`
+
+/** `readAt`: the time of the read that proved OFF; 0 for everything else. */
+function setYoloFlag(key, on, heard, readAt = 0) {
+  const changed = yoloFlags.get(key)?.on !== on || Boolean(readAt)
+  yoloFlags.delete(key)
+  yoloFlags.set(key, { on, heard, readAt })
+  while (yoloFlags.size > YOLO_MAX_ENTRIES) yoloFlags.delete(yoloFlags.keys().next().value)
+  if (changed) bumpYolo()
+}
+
+/** `session.info`: what Hermes itself says about a chat. A frame that does not name its agent is not used. */
+function recordSessionYolo(event) {
+  const payload = event?.payload
+  const profile = text(payload?.profile_name)
+  if (!profile) return
+  const machine = eventMachine(event)
+  if (machine === null) return
+  const agent = `${machine}\u0000${profile}`
+  const mode = text(payload.approval_mode)
+  if (mode && (mode === 'off') !== yoloOpenAgents.has(agent)) {
+    if (mode === 'off') yoloOpenAgents.add(agent)
+    else yoloOpenAgents.delete(agent)
+    bumpYolo()
+  }
+  const id = text(payload.stored_session_id) || text(event.session_id)
+  // While the whole agent does not ask, a standalone gateway says `yolo: true` for every chat.
+  if (!id || typeof payload.yolo !== 'boolean' || yoloOpenAgents.has(agent)) return
+  const key = `${agent}\u0000${id}`
+  setYoloFlag(key, payload.yolo, ++yoloHeard, payload.yolo ? 0 : yoloFlags.get(key)?.readAt)
+}
+
+/** Why the zap of this row cannot work; '' when it can. */
+function yoloBlocked(session, route) {
+  if (!yoloChatId(session)) return 'YOLO: this chat has no id yet.'
+  const normalized = normalizeRoute(route)
+  if (!normalized) return 'YOLO: Navigator cannot reach the agent of this chat.'
+  if (yoloUnsafeAgents.has(yoloAgentKey(route))) return `YOLO: ${YOLO_UNSAFE}`
+  const direct = isActiveRoute(normalized) && typeof host.request === 'function'
+  if (!direct && (isLegacyRoute(normalized) || typeof host.requestProfile !== 'function')) {
+    return 'YOLO: this Hermes Desktop can only change chats of the active agent.'
+  }
+  return ''
+}
+
+/** 'on' | 'off' | 'unknown' | 'agent' (approvals are off for the whole agent). */
+function yoloState(session, route) {
+  if (yoloOpenAgents.has(yoloAgentKey(route))) return 'agent'
+  const flag = yoloFlags.get(yoloKey(session, route))
+  if (flag?.on) return 'on'
+  return flag?.readAt && Date.now() - flag.readAt < YOLO_OFF_MS ? 'off' : 'unknown'
+}
+
+/**
+ * After an OFF that Hermes confirmed: does it ask now? `state`: 'off' only when both reads say so, else 'on',
+ * 'agent' or 'unknown'. `heard`: the number of the last event before the change; in the answer, the number of the
+ * last event before the flag was read, so a later ON can be seen; `readAt`: the time before the first read. It runs
+ * while the chat is open.
+ */
+async function readYoloOff(route, runtimeId, key, heard) {
+  const read = async params => text((await requestForRoute(route, 'config.get', params).catch(() => null))?.value)
+  const readAt = Date.now()
+  let own = await read({ key: 'yolo', session_id: runtimeId })
+  if (!['0', '1'].includes(own)) {
+    // A standalone gateway has no such read. For an open chat it sent an event with the state that its guard
+    // uses (`--yolo` included) before its answer; for a closed chat it sends none.
+    const latest = yoloFlags.get(key)
+    own = latest && latest.heard !== heard ? (latest.on ? '1' : '0') : ''
+  }
+  const seen = yoloFlags.get(key)?.heard
+  // The mode of the profile of this chat. The event can carry the mode of another profile.
+  const mode = await read({ key: 'approvals.mode' })
+  const state = mode === 'off' ? 'agent' : own === '1' ? 'on' : own === '0' && mode ? 'off' : 'unknown'
+  return { state, heard: seen, readAt }
+}
+
+const YOLO_UNSAFE = 'this agent runs a Hermes older than 0.21.5. If the chat closes at the wrong moment, that version turns the approval prompts off for its whole process. Update Hermes to use the zap.'
+
+/**
+ * Hermes 0.21.1 to 0.21.4 (standalone) does not refuse the id of a chat that has just closed: the request then
+ * reaches the whole process. No answer names the version on every route, so ask for the guard itself: a request
+ * that only reads (`fast`, `status`), with an id that no chat has. A guarded Hermes answers "session not found".
+ */
+async function refuseUnsafeHermes(route) {
+  const nobody = `navigator-no-chat-${Date.now()}`
+  try {
+    await requestForRoute(route, 'config.set', { key: 'fast', session_id: nobody, value: 'status' })
+  } catch (error) {
+    if (/not.?found/i.test(error?.message || '')) return
+    throw error
+  }
+  yoloUnsafeAgents.add(yoloAgentKey(route))
+  throw new Error(YOLO_UNSAFE)
+}
+
+function yoloParams(runtimeId, enabled) {
+  if (typeof runtimeId !== 'string' || !runtimeId.trim()) throw new Error('Hermes gave no id for the open chat, so nothing was changed.')
+  if (typeof enabled !== 'boolean') throw new Error('YOLO needs a plain on or off, so nothing was changed.')
+  return { key: 'yolo', session_id: runtimeId, value: enabled ? '1' : '0' }
+}
+
+/** Sets YOLO for one chat on its own agent and returns the state that holds then (see yoloState). It throws; callers report. */
+async function setSessionYolo(session, route, enabled) {
+  const blocked = yoloBlocked(session, route)
+  if (blocked) throw new Error(blocked)
+  const key = yoloKey(session, route)
+  const heard = yoloFlags.get(key)?.heard
+  let sent = false
+  try {
+    clearRouteCatalogCache()
+    // By the id of the row: a shared gateway answers with the first id, and a standalone one with this part.
+    const read = await withStoredSession(route, text(session.id), async runtimeId => {
+      const params = yoloParams(runtimeId, enabled)
+      // On a shared gateway the runtime id is the stored id, and no request reaches the whole process.
+      if (runtimeId !== yoloChatId(session)) await refuseUnsafeHermes(route)
+      sent = true
+      const answer = await requestForRoute(route, 'config.set', params)
+      if (!['0', '1'].includes(answer?.value) || answer.scope === 'global') throw new Error('Hermes did not confirm the change')
+      return answer.value === '1' ? { state: 'on' } : readYoloOff(route, runtimeId, key, heard)
+    }, { oneSetting: true })
+    // Hermes can say ON between the read and this line. That is newer than the read.
+    const latest = yoloFlags.get(key)
+    const state = ['off', 'unknown'].includes(read.state) && latest?.on && latest.heard !== read.heard ? 'on' : read.state
+    if (state === 'agent') yoloOpenAgents.add(yoloAgentKey(route))
+    setYoloFlag(key, state === 'on', latest?.heard, state === 'off' ? read.readAt : 0)
+    // Draws the row again when the read is old.
+    if (state === 'off') setTimeout(bumpYolo, Math.max(0, read.readAt + YOLO_OFF_MS - Date.now()) + 50)
+    return state
+  } catch (error) {
+    // Hermes may have made the change before the failure, so the old state is no longer known.
+    if (sent && yoloFlags.delete(key)) bumpYolo()
+    throw error
+  }
+}
+
+const YOLO_NOTES = {
+  kept: 'Hermes kept YOLO off for this chat.',
+  on: 'Hermes still runs commands without asking in this chat: another window turned YOLO on, or Hermes itself runs with --yolo.',
+  agent: 'YOLO is off for this chat, but Hermes still runs commands without asking: approval prompts are off for this whole agent (approvals.mode: off).',
+  unknown: 'YOLO is off for this chat. Navigator cannot read here if Hermes asks again, so the zap shows "not read".'
+}
+
+/** The click. Anything that is not known to be ON is turned on, so a zap that is not lit always lights. */
+async function toggleSessionYolo(session, route) {
+  const key = yoloKey(session, route)
+  if (yoloPending.has(key)) return
+  const enabled = yoloState(session, route) !== 'on'
+  yoloPending.add(key)
+  bumpYolo()
+  try {
+    const state = await setSessionYolo(session, route, enabled)
+    const message = state === (enabled ? 'on' : 'off') ? '' : YOLO_NOTES[enabled ? 'kept' : state]
+    if (message) host.notify({ kind: state === 'unknown' ? 'info' : 'warning', message })
+  } catch (err) {
+    host.notifyError?.(err, 'YOLO was not changed for this chat')
+  } finally {
+    yoloPending.delete(key)
+    bumpYolo()
+  }
 }
 
 // ── Bulk Selection & Actions ─────────────────────────────────────────────────
@@ -3077,7 +3776,7 @@ function partitionBusy(ids, route, rosterBusy = null) {
   const busy = isLocalRoute(route) ? readAtom(host?.state?.busyBySession) || {} : {}
   const runnable = []
   const skipped = []
-  for (const id of ids) (busy[id] || rosterBusy?.has(id) ? skipped : runnable).push(id)
+  for (const id of ids) (idsOfChat(id, route).some(key => busy[key] || rosterBusy?.has(key)) ? skipped : runnable).push(id)
   return { runnable, skipped }
 }
 
@@ -3112,16 +3811,16 @@ async function rosterBusyIds(route) {
 const BULK_ACTIONS = {
   archive: {
     verb: 'Archived',
-    run: (id, route) => archiveStoredSession(id, route)
+    run: (id, route, { listed }) => archiveStoredSession(id, route, listed)
   },
   delete: {
     verb: 'Deleted',
     // The batch takes time, so an open chat is looked up again just before it is closed.
-    run: async (id, route, { roster }) => deleteStoredSession(id, route, roster.open.has(id) ? await readRoster(route) : roster)
+    run: async (id, route, { roster }) => deleteStoredSession(id, route, ownIds(id, route).some(key => roster.open.has(key)) ? await readRoster(route) : roster)
   },
   move: {
     verb: 'Moved',
-    build: (id, { cwd }) => ['session.workspace.move', { session_key: id, cwd }]
+    run: (id, route, { cwd, roster }) => moveStoredSession(id, route, cwd, roster)
   }
 }
 
@@ -3129,7 +3828,9 @@ function summarizeBulk(verb, { done = [], failed = [], skipped = [] } = {}) {
   const parts = []
   if (done.length) parts.push(`${verb} ${done.length} session${done.length === 1 ? '' : 's'}`)
   if (failed.length) {
-    const reason = String(failed[0]?.error?.message || '').slice(0, 80)
+    const error = failed[0]?.error
+    const plain = plainError(error)
+    const reason = plain === error ? String(error?.message || '').slice(0, 80) : plain.message
     parts.push(`${failed.length} failed${reason ? ` (${reason})` : ''}`)
   }
   if (skipped.length) parts.push(`${skipped.length} skipped (running)`)
@@ -3137,24 +3838,43 @@ function summarizeBulk(verb, { done = [], failed = [], skipped = [] } = {}) {
   return { kind: failed.length ? 'error' : done.length ? 'success' : 'info', message: parts.join(' · ') }
 }
 
+// A batch reads the running chats again when its last read is older than this.
+const ROSTER_FRESH_MS = 1000
+
 async function bulkMutate(action, ids, route, options = {}) {
   const spec = BULK_ACTIONS[action]
   if (!spec) throw new Error(`Unknown bulk action: ${action}`)
 
   // The running check resolves the route fresh; the rest of the batch reuses the cached catalog.
   clearRouteCatalogCache()
-  const roster = await readRoster(route)
-  const { runnable, skipped } = partitionBusy(ids, route, roster.busy)
+  let roster = await readRoster(route)
+  let readAt = Date.now()
+  // One chat can be ticked under two ids, in two views.
+  const chats = ids.filter((id, index) => !ids.slice(0, index).some(prior => sameChat(prior, id, route)))
+  const { runnable, skipped } = partitionBusy(chats, route, roster.busy)
+  const listed = listedChats(route)
+  const late = []
   const result = await runBulk(runnable, async id => {
-    if (spec.run) return spec.run(id, route, { ...options, roster })
-    const [method, params] = spec.build(id, options)
-    return requestForRoute(route, method, params)
+    // The batch takes time, and a chat can start a turn in it.
+    if (Date.now() - readAt > ROSTER_FRESH_MS) {
+      roster = await readRoster(route)
+      readAt = Date.now()
+    }
+    if (partitionBusy([id], route, roster.busy).skipped.length) {
+      late.push(id)
+      throw new Error(REFUSALS.session_busy)
+    }
+    return spec.run(id, route, { ...options, roster, listed })
   })
+  result.failed = result.failed.filter(({ id }) => !late.includes(id))
+  skipped.push(...late)
 
-  if (action === 'delete') noteDeleted(result.done, route)
+  // A chat that was ticked under two ids counts under both.
+  const done = [...new Set([...result.done, ...ids.filter(id => result.done.some(one => sameChat(one, id, route)))])]
+  if (action === 'delete') noteDeleted(done, route)
   invalidateRoute(route)
-  deselectSessions(route, result.done)
-  if (action === 'delete') forgetSessionMarks(result.done, route)
+  deselectSessions(route, done)
+  if (action === 'delete') forgetSessionMarks(done, route)
   const outcome = { action, ...result, skipped }
   host.notify(summarizeBulk(spec.verb, outcome))
   return outcome
@@ -3644,10 +4364,6 @@ const STATUS_BADGE_TONES = {
     color: 'var(--ui-accent)',
     backgroundColor: 'color-mix(in srgb, var(--ui-accent) 14%, transparent)'
   },
-  success: {
-    color: 'var(--ui-green)',
-    backgroundColor: 'color-mix(in srgb, var(--ui-green) 14%, transparent)'
-  },
   secondary: {
     color: 'var(--ui-text-secondary)',
     backgroundColor: 'color-mix(in srgb, var(--ui-text-secondary) 12%, transparent)'
@@ -3667,49 +4383,10 @@ const LIVE_PART_COLORS = {
   quaternary: 'var(--ui-text-quaternary)'
 }
 
+// What runs beside the state of the chat. The state itself is the sprite (chatState).
 function SessionStatusIcons({ liveStatus }) {
   if (!liveStatus) return null
   const badges = []
-
-  if (liveStatus.waiting) {
-    badges.push(jsx('span', {
-      'data-status-icon': 'needs-you',
-      role: 'img',
-      'aria-label': 'Needs you',
-      title: 'Needs you — waiting for your decision or answer',
-      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
-      style: STATUS_BADGE_TONES.warning,
-      children: jsx(Codicon, { name: 'bell-dot', size: '0.6875rem' })
-    }, 'needs-you'))
-  } else if (liveStatus.quiet) {
-    const mins = liveStatus.quietMinutes || 5
-    badges.push(jsx('span', {
-      'data-status-icon': 'quiet',
-      role: 'img',
-      'aria-label': `Quiet (${mins}m)`,
-      title: `Quiet — turn in progress, silent for ${mins} min`,
-      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
-      style: STATUS_BADGE_TONES.muted,
-      children: jsx(Codicon, { name: 'clock', size: '0.6875rem' })
-    }, 'quiet'))
-  }
-
-  if (liveStatus.subagents > 0) {
-    const goals = (liveStatus.tasks || []).map(t => text(t?.goal)).filter(Boolean)
-    const countLabel = `${liveStatus.subagents} subagent${liveStatus.subagents === 1 ? '' : 's'} running`
-    badges.push(jsxs('span', {
-      'data-status-icon': 'subagents',
-      role: 'img',
-      'aria-label': countLabel,
-      title: formatListTooltip(countLabel, goals),
-      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none tabular-nums',
-      style: STATUS_BADGE_TONES.accent,
-      children: [
-        jsx(Codicon, { name: 'agent', size: '0.6875rem' }),
-        jsx('span', { children: String(liveStatus.subagents) })
-      ]
-    }, 'subagents'))
-  }
 
   if (liveStatus.background > 0) {
     const countLabel = `${liveStatus.background} background process${liveStatus.background === 1 ? '' : 'es'} running`
@@ -3727,20 +4404,7 @@ function SessionStatusIcons({ liveStatus }) {
     }, 'background'))
   }
 
-  if (liveStatus.hotCache) {
-    const cacheLabel = liveStatus.hotCacheMinutes
-      ? `Hot prompt cache — ~${liveStatus.hotCacheMinutes}m left`
-      : 'Hot prompt cache'
-    badges.push(jsx('span', {
-      'data-status-icon': 'hot-cache',
-      role: 'img',
-      'aria-label': cacheLabel,
-      title: cacheLabel,
-      className: 'inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] font-medium leading-none',
-      style: STATUS_BADGE_TONES.success,
-      children: jsx(Codicon, { name: 'flame', size: '0.6875rem' })
-    }, 'hot-cache'))
-  }
+  if (liveStatus.flame) badges.push(jsx(CacheFlame, { size: liveStatus.flame, minutes: liveStatus.hotCacheMinutes }, 'hot-cache'))
 
   if (badges.length === 0) return null
   return jsx('span', {
@@ -3797,6 +4461,382 @@ function LiveActivityBar({ liveActivity, showScope = false }) {
   })
 }
 
+// The four looks of the zap. Inline and from theme variables only (see segActiveStyle).
+const YOLO_LOOKS = {
+  on: {
+    color: 'var(--ui-status-warning, var(--ui-yellow))',
+    backgroundColor: 'color-mix(in srgb, var(--ui-status-warning, var(--ui-yellow)) 24%, transparent)',
+    boxShadow: 'inset 0 0 0 1px var(--ui-status-warning, var(--ui-yellow))'
+  },
+  off: { color: 'var(--ui-text-tertiary)' },
+  unknown: { color: 'var(--ui-text-quaternary)', outline: '1px dashed var(--ui-stroke-secondary)', outlineOffset: '-1px' }
+}
+const YOLO_TITLES = {
+  on: 'YOLO is on for this chat: Hermes runs its commands without asking you. Click to turn it off.',
+  off: 'YOLO is off for this chat: Navigator read it just now. Click to let Hermes run the commands of this chat without asking you.',
+  unknown: 'YOLO: not read. It can be on or off. Click to turn it on: Hermes then runs the commands of this chat without asking you.',
+  agent: 'Approval prompts are off for this whole agent (approvals.mode: off), so a chat has nothing to turn off. Change it in the settings of Hermes.'
+}
+
+// A span, as SelectBox and TagPill: the row itself is a button, and a click here must not reach it.
+function YoloButton({ session, route }) {
+  useValue(yoloRevisionAtom)
+  const state = yoloState(session, route)
+  const blocked = yoloBlocked(session, route)
+  const disabled = Boolean(blocked) || state === 'agent'
+  const pending = yoloPending.has(yoloKey(session, route))
+  const press = (e) => {
+    e.stopPropagation()
+    if (disabled) return
+    haptic?.('selection')
+    void toggleSessionYolo(session, route)
+  }
+  return jsx('span', {
+    role: 'button',
+    tabIndex: 0,
+    'data-yolo': state,
+    'aria-label': 'YOLO for this chat',
+    'aria-pressed': state === 'unknown' ? 'mixed' : state !== 'off',
+    'aria-disabled': disabled || undefined,
+    'aria-busy': pending || undefined,
+    title: blocked || YOLO_TITLES[state],
+    className: 'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors',
+    style: {
+      ...(YOLO_LOOKS[state] || YOLO_LOOKS.on),
+      cursor: disabled ? 'not-allowed' : 'pointer',
+      ...(disabled || pending ? { opacity: 0.5 } : {})
+    },
+    onClick: press,
+    onKeyDown: (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return
+      e.preventDefault()
+      press(e)
+    },
+    children: jsx(Codicon, { name: 'zap', size: '0.75rem' })
+  })
+}
+
+// ── The state of a chat as one sprite ───────────────────────────────────────
+// The approved pixel art (set 2, not redrawn): 16 lines, one or four pictures of 22
+// columns side by side; `ms` is the time of each picture (0: one picture, still). A dot is transparent.
+// Fixed colours, on purpose: a colour has the same meaning in every theme. This and FLAMES are the only
+// exceptions to the rule "theme variables only". To change the colour of a figure, change it here.
+const SPRITE_COLOURS = {
+  b: '#3b9eff', // the main agent
+  p: '#b07cff', // everything of a subagent
+  a: '#ffb020', // needs you
+  y: '#ffd21f', // needs you, the flash
+  r: '#ff5c5c', // failed
+  g: '#35c46a', // done
+  x: '#6f757e' // dim: stopped, asleep, and the ground
+}
+const STATE_SPRITES = {
+  asking: { ms: 320, art: [
+    '..........aa..........|..........aa..........|..........aa..........|..........yy..........',
+    '..........aa..........|..........aa..........|..........aa..........|..........yy..........',
+    '.........aaaa.........|.........aaaa.........|.........aaaa.........|.........yyyy.........',
+    '........aaaaaa........|........aaaaaa........|........aaaaaa........|........yyyyyy........',
+    '........aaaaaa........|........aaaaaa........|........aaaaaa........|........yyyyyy........',
+    '.......aaaaaaaa.......|.......aaaaaaaa.......|.......aaaaaaaa.......|.......yyyyyyyy.......',
+    '......aaa....aaa......|......aaa....aaa......|......aaa....aaa......|......yyy....yyy......',
+    '.....aaa..aa..aaa.....|.....aaa..aa..aaa.....|.....aaa..aa..aaa.....|.....yyy..yy..yyy.....',
+    '.....aaaaaaa..aaa.....|.....aaaaaaa..aaa.....|.....aaaaaaa..aaa.....|.....yyyyyyy..yyy.....',
+    '....aaaaaaa..aaaaa....|....aaaaaaa..aaaaa....|....aaaaaaa..aaaaa....|....yyyyyyy..yyyyy....',
+    '...aaaaaaa..aaaaaaa...|...aaaaaaa..aaaaaaa...|...aaaaaaa..aaaaaaa...|...yyyyyyy..yyyyyyy...',
+    '...aaaaaaa..aaaaaaa...|...aaaaaaa..aaaaaaa...|...aaaaaaa..aaaaaaa...|...yyyyyyy..yyyyyyy...',
+    '..aaaaaaaaaaaaaaaaaa..|..aaaaaaaaaaaaaaaaaa..|..aaaaaaaaaaaaaaaaaa..|..yyyyyyyyyyyyyyyyyy..',
+    '.aaaaaaaaa..aaaaaaaaa.|.aaaaaaaaa..aaaaaaaaa.|.aaaaaaaaa..aaaaaaaaa.|.yyyyyyyyy..yyyyyyyyy.',
+    '.aaaaaaaaaaaaaaaaaaaa.|.aaaaaaaaaaaaaaaaaaaa.|.aaaaaaaaaaaaaaaaaaaa.|.yyyyyyyyyyyyyyyyyyyy.',
+    '.aaaaaaaaaaaaaaaaaaaa.|.aaaaaaaaaaaaaaaaaaaa.|.aaaaaaaaaaaaaaaaaaaa.|.yyyyyyyyyyyyyyyyyyyy.'
+  ] },
+  crew: { ms: 480, art: [
+    '......................|......................|......................|......................',
+    '......................|......................|......................|......................',
+    '......................|......................|......................|......................',
+    '....bb..........pp....|....bb..........pp....|....bb..........pp....|....bb..........pp....',
+    '...bbbb........pppp...|...bbbb........pppp...|...bbbb........pppp...|...bbbb........pppp...',
+    '....bb..........pp....|....bb..........pp....|....bb..........pp....|....bb..........pp....',
+    '........bbb...........|...........ppp........|........bbb...........|...........ppp........',
+    '...bbb..bbb.....ppp...|...bbb.....ppp..ppp...|...bbb..bbb.....ppp...|...bbb.....ppp..ppp...',
+    '..bbbb.bb.......pppp..|..bbbb.......pp.pppp..|..bbbb.bb.......pppp..|..bbbb.......pp.pppp..',
+    '..bbb.b........p.ppp..|..bbb.b........p.ppp..|..bbb.b........p.ppp..|..bbb.b........p.ppp..',
+    '.bbb..........p...ppp.|.bbb...b..........ppp.|.bbb..........p...ppp.|.bbb...b..........ppp.',
+    '..b.b........p...p.p..|..b.b...b........p.p..|..b.b........p...p.p..|..b.b...b........p.p..',
+    '.b...b.......p..p...p.|.b...b..b.......p...p.|.b...b.......p..p...p.|.b...b..b.......p...p.',
+    '.b...b....xxpp..p...p.|.b...b..bbxx....p...p.|.b...b....xxpp..p...p.|.b...b..bbxx....p...p.',
+    'b...b....xxxxp...p...p|b...b...bxxxx....p...p|b...b....xxxxp...p...p|b...b...bxxxx....p...p',
+    'b...b...xxxxxx...p...p|b...b...xxxxxx...p...p|b...b...xxxxxx...p...p|b...b...xxxxxx...p...p'
+  ] },
+  helpers: { ms: 480, art: [
+    '......................|......................|......................|......................',
+    '..bbbb................|..bbbb................|..bbbb................|..bbbb................',
+    '.bbbbbb......pppppppp.|.bbbbbb...............|.bbbbbb......pppppppp.|.bbbbbb...............',
+    '..bbbb.......pppppppp.|..bbbb................|..bbbb.......pppppppp.|..bbbb................',
+    '...bb...........pp....|...bb........pppppppp.|...bb...........pp....|...bb........pppppppp.',
+    '...............pppp...|.............pppppppp.|...............pppp...|.............pppppppp.',
+    '.bbbbbb........pppp...|.bbbbbb.........pp....|.bbbbbb........pppp...|.bbbbbb.........pp....',
+    '.bbbbbb........pppp...|.bbbbbb........pppp...|.bbbbbb........pppp...|.bbbbbb........pppp...',
+    '.b.bb.b........pppp...|.b.bb.b........pppp...|.b.bb.b........pppp...|.b.bb.b........pppp...',
+    '.b.bb.b.........pp....|.b.bb.b........pppp...|.b.bb.b.........pp....|.b.bb.b........pppp...',
+    '..bbbb..........pp....|..bbbb.........pppp...|..bbbb..........pp....|..bbbb.........pppp...',
+    '..b..b..........pp...p|..b..b..........pp....|..b..b..........pp...p|..b..b..........pp....',
+    '..b..b.....p..........|..b..b......p...pp....|..b..b.....p..........|..b..b......p...pp....',
+    '..b..b................|..b..b..........pp...p|..b..b................|..b..b..........pp...p',
+    '..b..b...............p|..b..b.....p..........|..b..b...............p|..b..b.....p..........',
+    '.bb.bb.....ppppppppppp|.bb.bb.....ppppppppppp|.bb.bb.....ppppppppppp|.bb.bb.....ppppppppppp'
+  ] },
+  quiet: { ms: 0, art: [
+    '......................',
+    '.............xxxxx....',
+    '................x.....',
+    '...............x......',
+    '..............x.......',
+    '.............xxxxx....',
+    '...xxxxxxx............',
+    '.......xx.............',
+    '......xx..............',
+    '.....xx...............',
+    '....xx................',
+    '...xxxxxxx............',
+    '......................',
+    '......................',
+    '......................',
+    '......................'
+  ] },
+  working: { ms: 260, art: [
+    '.............bbb......|.............bbb......|.............bbb......|.............bbb......',
+    '.............bbb......|.............bbb......|.............bbb......|............bbb.......',
+    '............bbb.......|............bbb.......|............bbb.......|...........bbbb.......',
+    '..........bbbbb.......|...........bbbb.......|..........bbbbb.......|..........bbbb........',
+    '.........bbbbb........|..........bbbb........|.........bbbbb........|..........bbbbb.......',
+    '........bb.bbb.bb.....|..........bbbbb.......|........bb.bbb.bb.....|.........bbbbb.bb.....',
+    '.......bb.bbbbbbb.....|.........bbbbb.bb.....|.......bb.bbbbbbb.....|.........bb.bbbb......',
+    '.xxxx..b..bbb..b......|.........bb.bbbb......|.xxxx..b..bbb..b......|...........bbb........',
+    '..........bbb.........|...........bbb........|..........bbb.........|...........bbbb.......',
+    '.........bbbbb........|...........bbbb.......|.........bbbbb........|...........bb.bb......',
+    '.........bb.bbb.......|...........bb.bb......|.........bb.bbb.......|.........bbbb.bb......',
+    '..xxx...bb...bbb......|.........bbbb.bb......|..xxx...bbbbbbbb......|........bbb..bb.......',
+    '.......bbb....bb......|........bbb..bb.......|.........bb...bbb.....|.............bb.......',
+    '.......bb.....bb......|.............bb.......|........bb.....bb.....|.............bb.......',
+    '..............bb......|.............bb.......|.......bb......bb.....|.............bbb......',
+    '..............bbb.....|.............bbb......|.......bb......bb.....|......................'
+  ] },
+  stopped: { ms: 0, art: [
+    '.........xx...........',
+    '......xx.xx.xx........',
+    '......xx.xx.xx........',
+    '......xx.xx.xx........',
+    '......xx.xx.xx........',
+    '......xx.xx.xx........',
+    '......xxxxxxxx........',
+    '......xxxxxxxx........',
+    '.....xxxxxxxxx........',
+    '.....xxxxxxxxxx.......',
+    '.....xxxxxxxxxxx......',
+    '......xxxxxxxxx.......',
+    '.......xxxxxxxx.......',
+    '........xxxxxx........',
+    '........xxxxxx........',
+    '......................'
+  ] },
+  failed: { ms: 320, art: [
+    '.......rrrrrrrr.......|.......rrrrrrrr.......|.......rrrrrrrr.......|......................',
+    '......rrrrrrrrrr......|......rrrrrrrrrr......|......rrrrrrrrrr......|......................',
+    '.....rrrrrrrrrrrr.....|.....rrrrrrrrrrrr.....|.....rrrrrrrrrrrr.....|......................',
+    '....rrrrrrrrrrrrrr....|....rrrrrrrrrrrrrr....|....rrrrrrrrrrrrrr....|......................',
+    '...rrrr..rrrrr..rrr...|...rrrr..rrrrr..rrr...|...rrrr..rrrrr..rrr...|......................',
+    '...rrrrr..rrr..rrrr...|...rrrrr..rrr..rrrr...|...rrrrr..rrr..rrrr...|......................',
+    '...rrrrrr..r..rrrrr...|...rrrrrr..r..rrrrr...|...rrrrrr..r..rrrrr...|......................',
+    '...rrrrrrr...rrrrrr...|...rrrrrrr...rrrrrr...|...rrrrrrr...rrrrrr...|......................',
+    '...rrrrrrr...rrrrrr...|...rrrrrrr...rrrrrr...|...rrrrrrr...rrrrrr...|......................',
+    '...rrrrrr..r..rrrrr...|...rrrrrr..r..rrrrr...|...rrrrrr..r..rrrrr...|......................',
+    '...rrrrr..rrr..rrrr...|...rrrrr..rrr..rrrr...|...rrrrr..rrr..rrrr...|......................',
+    '...rrrr..rrrrr..rrr...|...rrrr..rrrrr..rrr...|...rrrr..rrrrr..rrr...|......................',
+    '....rrrrrrrrrrrrrr....|....rrrrrrrrrrrrrr....|....rrrrrrrrrrrrrr....|......................',
+    '.....rrrrrrrrrrrr.....|.....rrrrrrrrrrrr.....|.....rrrrrrrrrrrr.....|......................',
+    '......rrrrrrrrrr......|......rrrrrrrrrr......|......rrrrrrrrrr......|......................',
+    '.......rrrrrrrr.......|.......rrrrrrrr.......|.......rrrrrrrr.......|......................'
+  ] },
+  done: { ms: 200, art: [
+    '........gg............|..........gg..........|............gg........|..........gg..........',
+    '.......gggg...........|.........gggg.........|...........gggg.......|.........gggg.........',
+    '.......gggg..g........|......g..gggg.........|...........gggg..g....|......g..gggg.........',
+    '........gg...g........|......g...gg..........|............gg...g....|......g...gg..........',
+    '.....g.gggg.gg........|......gg.gggg.g.......|.........g.gggg.gg....|......gg.gggg.g.......',
+    '....gggggggggg........|......gggggggggg......|........gggggggggg....|......gggggggggg......',
+    '....g..gggg...........|.........gggg..g......|........g..gggg.......|.........gggg..g......',
+    '....g..gggg...........|.........gggg..g......|........g..gggg.......|.........gggg..g......',
+    '....g.gggggg..........|........gggggg.g......|........g.gggggg......|........gggggg.g......',
+    '.....gggggggg.........|.......gggggggg.......|.........gggggggg.....|.......gggggggg.......',
+    '.....ggg..ggg.........|.......ggg..ggg.......|.........ggg..ggg.....|.......ggg..ggg.......',
+    '.....gg....gg.........|.......gg....gg.......|.........gg....gg.....|.......gg....gg.......',
+    '......g....g..........|........g....g........|..........g....g......|........g....g........',
+    '......g....g..........|........g....g........|..........g....g......|........g....g........',
+    '.....gg....gg.........|.......gg....gg.......|.........gg....gg.....|.......gg....gg.......',
+    '......................|......................|......................|......................'
+  ] }
+}
+// The hot-cache flame (approved 2026-12-24, redrawn larger the same day): 16 lines, two pictures of 14 columns. The less
+// time is left, the smaller and the slower it is.
+const FLAME_COLOURS = { r: '#ff5a2b', o: '#ff9a1f', y: '#ffe14d' }
+const FLAMES = {
+  tall: { ms: 220, words: 'Much time: answer at any time.', art: [
+    '......r.......|......r.......',
+    '.....rr.......|......rr......',
+    '.....rr....r..|.r....rr......',
+    '..r..rrr..rr..|.rr..rrr..r...',
+    '..r.rrorr.r...|..r.rrorr.r...',
+    '..rrrroorrr...|..rrroorrrr...',
+    '.rrroooooorr..|.rrroooooorr..',
+    '.rroooooooorr.|.rroooooooorr.',
+    'rrooooyyooorr.|rrooooyyooorr.',
+    'rrooyyyyyoorr.|rrooyyyyyoorr.',
+    'rooyyyyyyyoor.|rooyyyyyyyoor.',
+    'rooyyyyyyyoor.|rooyyyyyyyoor.',
+    'rooyyyyyyyoor.|rooyyyyyyyoor.',
+    '.rooyyyyyoor..|.rooyyyyyoor..',
+    '..rrooooorr...|..rrooooorr...',
+    '...rrrrrrr....|...rrrrrrr....'
+  ] },
+  medium: { ms: 320, words: 'Less time: answer soon.', art: [
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '......r.......|......r.......',
+    '.....rr..r....|...r..rr......',
+    '....rrr.rr....|...rr.rrr.....',
+    '...rrorrrr....|...rrrrorr....',
+    '..rrooorrrr...|..rrrrooorr...',
+    '..rooooooorr..|..rooooooorr..',
+    '.rrooyyyoorr..|.rrooyyyoorr..',
+    '.rooyyyyyoor..|.rooyyyyyoor..',
+    '.rooyyyyyoor..|.rooyyyyyoor..',
+    '.rrooyyyoorr..|.rrooyyyoorr..',
+    '..rroooooorr..|..rroooooorr..',
+    '...rrrrrrr....|...rrrrrrr....'
+  ] },
+  ember: { ms: 520, words: 'Almost cold: last chance.', art: [
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '..............|..............',
+    '......r.......|......r.......',
+    '.....rr.......|......rr......',
+    '....rrrr......|.....rrrr.....',
+    '...rrorrr.....|...rrorrr.....',
+    '..rrooooorr...|..rrooooorr...',
+    '..rooyyyoor...|..rooyyyoor...',
+    '..rooyyyoor...|..rooyyyoor...',
+    '..rroooorr....|..rroooorr....',
+    '...rrrrrr.....|...rrrrrr.....'
+  ] }
+}
+const FLAME_WIDTH = 14
+const SPRITE_WIDTH = 22
+const SPRITE_HEIGHT = 16
+// The pictures move past a window of one picture. One rule for all rows, in the Navigator itself:
+// a @keyframes rule that comes and goes with a row would cost style work for every moving element.
+const SPRITE_CSS =
+  '@keyframes ha-nav-sprite { to { transform: translateX(-100%) } } ' +
+  '.ha-nav-sprite { animation: ha-nav-sprite 1s steps(4) infinite } ' +
+  '.ha-nav-flame { animation: ha-nav-sprite 1s steps(2) infinite } ' +
+  '@media (prefers-reduced-motion: reduce) { .ha-nav-sprite, .ha-nav-flame { animation: none } }'
+
+const pixelStrips = new Map() // drawing -> element: it is the same in every row
+
+function pixelStrip(drawing, pictureWidth, colours, className) {
+  if (!pixelStrips.has(drawing)) {
+    const { ms, art } = drawing
+    const pictures = art[0].split('|').length
+    const rects = []
+    art.forEach((line, y) => line.split('|').forEach((picture, frame) => {
+      for (const run of picture.matchAll(/([a-z])\1*/g)) {
+        const x = frame * pictureWidth + run.index
+        rects.push(jsx('rect', { x, y, width: run[0].length, height: 1, fill: colours[run[1]] }, `${x}-${y}`))
+      }
+    }))
+    pixelStrips.set(drawing, jsx('svg', {
+      'aria-hidden': 'true',
+      className: ms ? className : undefined,
+      viewBox: `0 0 ${pictures * pictureWidth} ${art.length}`,
+      width: pictures * pictureWidth,
+      height: art.length,
+      shapeRendering: 'crispEdges',
+      style: { display: 'block', maxWidth: 'none', animationDuration: ms ? `${pictures * ms}ms` : undefined },
+      children: rects
+    }))
+  }
+  return pixelStrips.get(drawing)
+}
+
+/** How long the prompt cache of a chat stays hot. It gets smaller with the live poll; it has no timer. */
+function CacheFlame({ size, minutes }) {
+  const title = `Hot prompt cache: ~${minutes}m left. ${FLAMES[size].words}`
+  return jsx('span', {
+    'data-status-icon': 'hot-cache',
+    'data-flame': size,
+    role: 'img',
+    'aria-label': title,
+    title,
+    className: 'shrink-0',
+    style: { display: 'block', width: FLAME_WIDTH, height: FLAMES[size].art.length, overflow: 'hidden' },
+    children: pixelStrip(FLAMES[size], FLAME_WIDTH, FLAME_COLOURS, 'ha-nav-flame')
+  })
+}
+
+/**
+ * What the row shows for a chat, the most urgent state first: { state, count, title }, or null for no sprite.
+ * `asked`: open questions in the Decisions tab. `busy`: Desktop itself says that the turn of this chat runs.
+ * Without a live status nothing is guessed.
+ */
+function chatState(liveStatus, asked = 0, busy = false) {
+  const subagents = liveStatus?.subagents || 0
+  const goals = (liveStatus?.tasks || []).map(t => text(t?.goal)).filter(Boolean)
+  const helpers = `${subagents} subagent${subagents === 1 ? '' : 's'} running${goals.length ? ` (${goals.slice(0, 4).join(', ')}${goals.length > 4 ? `, +${goals.length - 4}` : ''})` : ''}`
+  if (asked > 0 || liveStatus?.waiting) {
+    const what = asked > 0
+      ? `${asked} question${asked === 1 ? '' : 's'} in this chat wait${asked === 1 ? 's' : ''} on you (Decisions tab).`
+      : 'the chat waits for your decision or answer.'
+    return { state: 'asking', count: asked, title: `Needs you: ${what}${subagents ? ` ${helpers}.` : ''}` }
+  }
+  const working = Boolean(liveStatus?.working || busy)
+  const silent = liveStatus?.quiet ? `silent for ${liveStatus.quietMinutes || 5} min` : ''
+  if (subagents && working) return { state: 'crew', count: subagents, title: `Working, with ${helpers}.${silent ? ` The main chat is ${silent}.` : ''}` }
+  // "Only subagents" says that the main chat waits, so that must have been read.
+  if (subagents && liveStatus.mainRead) return { state: 'helpers', count: subagents, title: `Only subagents work: ${helpers}. The main chat waits.` }
+  if (silent) return { state: 'quiet', count: 0, title: `Quiet: a turn is in progress, but ${silent}.` }
+  if (working) return { state: 'working', count: 0, title: 'Working.' }
+  // Nothing happens now: how did the last turn end?
+  if (liveStatus?.lastTurn === 'stopped') return { state: 'stopped', count: 0, title: 'Stopped: the last turn was stopped before it ended.' }
+  if (liveStatus?.lastTurn === 'failed') return { state: 'failed', count: 0, title: 'Failed: the last turn ended with an error.' }
+  if (liveStatus?.lastTurn === 'done' && liveStatus.flame === 'tall') {
+    return { state: 'done', count: 0, title: `Done: the last turn is complete, and the prompt cache is hot (~${liveStatus.hotCacheMinutes}m left).` }
+  }
+  return null
+}
+
+function StateSprite({ state, count = 0, title }) {
+  return jsxs('span', {
+    'data-sprite': state,
+    role: 'img',
+    'aria-label': title,
+    title,
+    className: 'inline-flex shrink-0 items-center gap-1',
+    children: [
+      jsx('span', { style: { display: 'block', width: SPRITE_WIDTH, height: SPRITE_HEIGHT, overflow: 'hidden' }, children: pixelStrip(STATE_SPRITES[state], SPRITE_WIDTH, SPRITE_COLOURS, 'ha-nav-sprite') }),
+      count > 1 ? jsx('span', {
+        className: 'text-[0.6875rem] font-medium leading-none tabular-nums',
+        style: { color: 'var(--ui-text-secondary)' },
+        children: String(count)
+      }) : null
+    ]
+  })
+}
+
 // ── Session Row with Context Menu ───────────────────────────────────────────
 
 function SessionStatusIndicator({ session, route, colorOverride }) {
@@ -3819,6 +4859,7 @@ function SessionStatusIndicator({ session, route, colorOverride }) {
 }
 
 function SessionRow({ session, focused, project, allProjects, route, liveStatus = null, asked = 0 }) {
+  noteChatIds(session, route)
   const owner = focusedOwner()
   const isCurrent = focused && focusedOnRoute(owner, route, focusAtom.get(), session.id)
   const tokenStr = formatTokens((session.input_tokens || 0) + (session.output_tokens || 0))
@@ -3876,7 +4917,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
       host.notify({ kind: 'success', message: 'Renamed session' })
       setRenameOpen(false)
     } catch (err) {
-      host.notifyError?.(err, 'Failed to rename session')
+      host.notifyError?.(plainError(err), 'Failed to rename session')
     } finally {
       setRenaming(false)
     }
@@ -3893,9 +4934,11 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
   const hasLiveArc = Boolean(
     liveStatus && !liveStatus.waiting && (liveStatus.working || liveStatus.subagents > 0 || liveStatus.background > 0)
   )
-  const isBusy = Boolean(
-    hasLiveArc || (onWindowMachine && session.id && (busyMap[session.id] || (isCurrent && focusedBusy)))
-  )
+  const busyHere = Boolean(onWindowMachine && session.id && (chatIds(session).some(id => busyMap[id]) || (isCurrent && focusedBusy)))
+  const isBusy = hasLiveArc || busyHere
+
+  // One mark for the state: with a sprite, the dot and the moving border go.
+  const shownState = chatState(liveStatus, asked, busyHere)
 
   const selection = useValue(selectionAtom)
   const selectMode = Boolean(selection?.active)
@@ -3919,17 +4962,17 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
     },
     title: unread ? `Unread · ${session.title || session.preview || session.id}` : (session.title || session.preview || session.id),
     children: [
-      isBusy ? jsx('span', { 'aria-hidden': 'true', className: 'arc-border arc-row' }) : null,
+      isBusy && !shownState ? jsx('span', { 'aria-hidden': 'true', className: 'arc-border arc-row' }) : null,
       selectMode ? jsx(SelectBox, {
         checked: selected,
         label: `Select ${session.title || session.preview || session.id}`,
         onToggle: () => toggleSessionSelected(route, session.id)
       }) : null,
-      jsx(SessionStatusIndicator, { session, route, colorOverride }),
+      shownState ? jsx(StateSprite, shownState) : jsx(SessionStatusIndicator, { session, route, colorOverride }),
       // The official dot paints only Desktop's own colour store, and only for an idle chat; this
       // bar shows Navigator's colour on every row of the window's machine (preview.8). A row on
       // another machine shows it in its own dot instead.
-      colorOverride && isWindowMachineRoute(route) ? jsx('span', {
+      colorOverride && (shownState || isWindowMachineRoute(route)) ? jsx('span', {
         'data-session-color': colorOverride,
         'aria-hidden': 'true',
         className: 'shrink-0',
@@ -3951,12 +4994,7 @@ function SessionRow({ session, focused, project, allProjects, route, liveStatus 
         children: session.title || session.preview || session.id
       }),
       jsx(SessionStatusIcons, { liveStatus }),
-      asked > 0 ? jsx('span', {
-        className: 'shrink-0 text-[0.6875rem] tabular-nums',
-        title: `${asked} question${asked === 1 ? '' : 's'} in this chat wait on you (Decisions tab)`,
-        'aria-label': `${asked} waiting question${asked === 1 ? '' : 's'}`,
-        children: asked > 1 ? `❓${asked}` : '❓'
-      }) : null,
+      jsx(YoloButton, { session, route }),
       sessionTags.length > 0 ? jsx(SessionTagBadges, {
         tags: sessionTags,
         maxVisible: 2,
@@ -4289,9 +5327,10 @@ function SessionBrowser({ route, liveActivity = null, askedSessions = null, aske
 
   const allProjects = treeQuery.data?.projects || []
   const rawSessions = listQuery.data?.sessions ?? []
+  const chats = rawSessions.filter(hasMessages)
+  const complete = listQuery.data?.complete ?? rawSessions.length < SESSIONS_LIMIT
   const filtered = orderByRecency(
-    rawSessions
-      .filter((s) => (s.message_count ?? 0) > 0)
+    chats
       .filter((s) => {
         const sTags = tagsMap[s.id] || []
         return matchesSessionFilter(s, q, sTags)
@@ -4326,13 +5365,15 @@ function SessionBrowser({ route, liveActivity = null, askedSessions = null, aske
           })
         ]
       }),
-      // The read stops at SESSIONS_LIMIT chats per profile; say so, as All agents does (preview.8).
-      listQuery.status === 'success' && rawSessions.length >= SESSIONS_LIMIT
+      // The reads have a limit; say so when a chat can be missing, as All agents does (preview.8).
+      listQuery.status === 'success' && !complete
         ? jsx('div', {
             className: `${hintStyle} px-3 pb-1`,
             role: 'status',
             'data-cap-note': 'true',
-            children: `Reads the ${SESSIONS_LIMIT} most recent chats of this profile; older chats are not listed here.`
+            children: chats.length >= SESSIONS_LIMIT
+              ? `Reads the ${SESSIONS_LIMIT} most recent chats of this profile; older chats are not listed here.`
+              : 'Reads a limited number of sessions of this profile, and empty ones count too, so an older chat can be missing here.'
           })
         : null,
       jsx('div', {
@@ -4344,8 +5385,8 @@ function SessionBrowser({ route, liveActivity = null, askedSessions = null, aske
               focused: s.id === currentId,
               allProjects,
               route,
-              asked: askedCount(askedSessions, askedAgent, route, s.id),
-              liveStatus: liveStatusForRow(liveActivity, route, s.id)
+              asked: askedCount(askedSessions, askedAgent, route, s),
+              liveStatus: liveStatusForRow(liveActivity, route, s)
             }, rowKey(route, s.id))
           ),
           jsx(ShowMoreButton, { total: filtered.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
@@ -4421,7 +5462,7 @@ function AllRecentBrowser({ routes, catalog = null, liveActivity = null, askedSe
   const rows = (recentQuery.data?.rows ?? []).filter(({ session, route }) =>
     (!pinnedOnly || isSessionPinned(session.id, session, route)) &&
     matchesSessionFilter(session, q, tagsFor(route, session.id)) &&
-    (!askedOnly || askedCount(askedSessions, askedAgent, route, session.id) > 0)
+    (!askedOnly || askedCount(askedSessions, askedAgent, route, session) > 0)
   )
   const notes = recentQuery.data ? describeAllRecentNotes(recentQuery.data) : []
   const catalogError = catalog?.status === 'error' ? text(catalog.error) || 'the read failed' : ''
@@ -4461,8 +5502,8 @@ function AllRecentBrowser({ routes, catalog = null, liveActivity = null, askedSe
                   focused: session.id === currentId,
                   allProjects: [],
                   route,
-                  asked: askedCount(askedSessions, askedAgent, route, session.id),
-                  liveStatus: liveStatusForRow(liveActivity, route, session.id)
+                  asked: askedCount(askedSessions, askedAgent, route, session),
+                  liveStatus: liveStatusForRow(liveActivity, route, session)
                 }, rowKey(route, session.id))
               ),
               jsx(ShowMoreButton, { total: rows.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
@@ -4533,9 +5574,9 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
   const busyMap = useValue(host?.state?.busyBySession || noBusyMapAtom) || {}
   const activeCount = (sessions || []).filter(s => {
     if (!s?.id) return false
-    const live = liveStatusForRow(liveActivity, route, s.id)
+    const live = liveStatusForRow(liveActivity, route, s)
     if (live && (live.working || live.waiting || live.subagents > 0 || live.background > 0)) return true
-    return Boolean(onWindowMachine && busyMap[s.id])
+    return Boolean(onWindowMachine && chatIds(s).some(id => busyMap[id]))
   }).length
 
   const projectCwd = resolveProjectCwd(project)
@@ -4702,8 +5743,8 @@ function ProjectCard({ project, allProjects, currentId, filterQuery, route, live
                         project,
                         allProjects,
                         route,
-                        asked: askedCount(askedSessions, askedAgent, route, s.id),
-                        liveStatus: liveStatusForRow(liveActivity, route, s.id)
+                        asked: askedCount(askedSessions, askedAgent, route, s),
+                        liveStatus: liveStatusForRow(liveActivity, route, s)
                       }, `${project.id}/${rowKey(route, s.id)}`)
                     ),
                     jsx(ShowMoreButton, { total: sessions.length, shown, onMore: () => setShown(shown + ROW_PAGE_SIZE) }, '__more__')
@@ -4949,8 +5990,9 @@ function agentOwnsRoute(agent, route) {
 }
 
 /** How many questions of that chat wait on the user. The list is of one agent; the same chat id can exist on another. */
-function askedCount(askedSessions, agent, route, sessionId) {
-  return (agentOwnsRoute(agent, route) && askedSessions?.[sessionId]) || 0
+function askedCount(askedSessions, agent, route, session) {
+  if (!askedSessions || !agentOwnsRoute(agent, route)) return 0
+  return [...new Set(chatIds(session))].reduce((total, id) => total + (askedSessions[id] || 0), 0)
 }
 
 const AGENT_MOVED = 'The chat in focus belongs to another agent now, so nothing was sent. Look at the tab again, then repeat the action.'
@@ -5894,7 +6936,15 @@ function NavigatorShell({ onClose } = {}) {
   const selectedRoute = browse.selected || (!browse.manual ? activeRoute : null)
   const liveRoute = activeRoute || (catalog.status === 'legacy' ? legacyActiveRoute(profile) : null)
   const liveQuery = useQuery(liveActivityQuery(liveRoute))
-  const liveActivity = liveQuery.data || null
+  const liveReadAt = liveQuery.data?.fetchedAt || 0
+  const liveActivity = Date.now() - liveReadAt <= LIVE_STALE_MS ? liveQuery.data : null
+  // One timer for the whole Navigator: a poll that hangs draws nothing again by itself.
+  const [, drawAgain] = useState(0)
+  useEffect(() => {
+    if (!liveReadAt) return undefined
+    const timer = setTimeout(() => drawAgain(n => n + 1), Math.max(0, liveReadAt + LIVE_STALE_MS - Date.now()) + 50)
+    return () => clearTimeout(timer)
+  }, [liveReadAt])
   const hasAll = typeof host?.listPersistedSessions === 'function'
   const isAll = view === 'all'
   const showLiveScope = Boolean(
@@ -5948,6 +6998,7 @@ function NavigatorShell({ onClose } = {}) {
   const availableProjects = projectsQuery.data?.projects || []
 
   const refreshChats = () => {
+    forgetYolo()
     if (isAll) {
       // A machine that was offline comes back only with a new read of the machine list.
       void catalog.refresh()
@@ -5972,6 +7023,7 @@ function NavigatorShell({ onClose } = {}) {
   return jsxs('div', {
     className: 'flex h-full min-h-0 flex-col bg-(--ui-bg-primary) text-(--ui-text-primary)',
     children: [
+      jsx('style', { children: SPRITE_CSS }),
       jsxs('div', {
         className: 'flex items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-2.5 py-1.5',
         children: [
@@ -6208,7 +7260,12 @@ export default {
 
     // Hot prompt-cache flags come from the usage events the Desktop already receives: no RPC, no account refresh.
     for (const type of CACHE_WARM_EVENT_TYPES) ctx.onEvent?.(type, recordCacheWarmth)
+    for (const type of TURN_EVENT_TYPES) ctx.onEvent?.(type, recordLastTurn)
     for (const type of ALL_RECENT_EVENT_TYPES) ctx.onEvent?.(type, refreshAllRecentSoon)
+
+    // The YOLO state of a chat comes with the session events that the Desktop already receives.
+    ctx.onEvent?.('session.info', recordSessionYolo)
+    ctx.onEvent?.('gateway.ready', forgetYolo)
 
     // Decisions: Pad (or, after the switch, the own engine) announces each change; refetch
     // then, and on window focus.
