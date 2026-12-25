@@ -185,7 +185,7 @@ If you installed 3.0.0 before you uninstalled the old version, do these steps in
 ---
 
 ## Screenshots
-The images under `docs/images/` were taken before v0.10.0 and do not show the All agents tab, the live activity summary bar, the row status icons, or the Decisions and Notes tabs.
+The images under `docs/images/` show version 3.0.0 in the Hermes web app, not in a Desktop window. All chats, projects, questions and tags in them are invented.
 
 ## Architecture & Compatibility
 - **Runtime:** Native ESM loaded by Hermes Desktop via `@hermes/plugin-sdk`.
